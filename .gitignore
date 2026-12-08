@@ -1,0 +1,12 @@
+node_modules/
+.pnpm-store/
+dist/
+data/*.db
+data/*.db-wal
+data/*.db-shm
+uploads/*
+!uploads/.gitkeep
+backups/
+.env
+.DS_Store
+.superpowers/
