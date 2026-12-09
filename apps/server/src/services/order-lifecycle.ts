@@ -228,8 +228,34 @@ export class OrderLifecycleService {
       return `${store.pickupPrefix}${seqStr}`;
     };
 
-    let outcome: 'PROCESSED' | 'IDEMPOTENT_SKIP' | 'NEED_AUTO_REFUND' = 'IDEMPOTENT_SKIP';
+    let outcome: 'PROCESSED' | 'IDEMPOTENT_SKIP' | 'NEED_AUTO_REFUND' | 'ALREADY_REFUNDED' =
+      'IDEMPOTENT_SKIP';
     let assignedPickupCode: string | null = null;
+    const autoRefundReason = '超时回调门店已打烊自动退款';
+
+    const lockChargedOrderForRefund = (fromStatus: 'CANCELLED' | 'REFUNDING') => {
+      this.deps.sqlite
+        .prepare(
+          `UPDATE orders
+           SET status = 'REFUNDING',
+               paid_cents = ?,
+               wx_transaction_id = ?,
+               paid_at = COALESCE(paid_at, ?),
+               refund_reason = COALESCE(refund_reason, ?),
+               updated_at = ?
+           WHERE id = ? AND status = ?`,
+        )
+        .run(
+          params.paidCents,
+          params.transactionId,
+          now,
+          autoRefundReason,
+          now,
+          existing.id,
+          fromStatus,
+        );
+      outcome = 'NEED_AUTO_REFUND';
+    };
 
     const tx = this.deps.sqlite.transaction(() => {
       // 常规路径：PENDING_PAYMENT -> PAID_WAITING
@@ -252,8 +278,20 @@ export class OrderLifecycleService {
 
       // 临界点检查：若刚被超时关单但微信侧已真实扣款
       const current = this.deps.db.select().from(orders).where(eq(orders.id, existing.id)).get()!;
+      if (current.status === 'REFUNDED') {
+        outcome = 'ALREADY_REFUNDED';
+        return;
+      }
+      if (current.status === 'REFUNDING') {
+        lockChargedOrderForRefund('REFUNDING');
+        return;
+      }
       if (current.status === 'CANCELLED') {
-        if (this.isStoreCurrentlyOpen(store, now)) {
+        const alreadyCaptured = current.paidCents > 0 || Boolean(current.wxTransactionId);
+        // 已真实扣款的取消单必须走退款，禁止因门店重开而恢复履约
+        if (alreadyCaptured || !this.isStoreCurrentlyOpen(store, now)) {
+          lockChargedOrderForRefund('CANCELLED');
+        } else {
           assignedPickupCode = allocatePickupCode();
           this.deps.sqlite
             .prepare(
@@ -271,15 +309,6 @@ export class OrderLifecycleService {
               existing.id,
             );
           outcome = 'PROCESSED';
-        } else {
-          this.deps.sqlite
-            .prepare(
-              `UPDATE orders
-               SET status = 'REFUNDING', paid_cents = ?, wx_transaction_id = ?, paid_at = ?, refund_reason = '超时回调门店已打烊自动退款', updated_at = ?
-               WHERE id = ? AND status = 'CANCELLED'`,
-            )
-            .run(params.paidCents, params.transactionId, now, now, existing.id);
-          outcome = 'NEED_AUTO_REFUND';
         }
       }
     });
@@ -288,48 +317,13 @@ export class OrderLifecycleService {
     if (outcome === 'IDEMPOTENT_SKIP') {
       return { processed: false, orderId: existing.id };
     }
+    if (outcome === 'ALREADY_REFUNDED') {
+      return { processed: true, autoRefunded: true, orderId: existing.id };
+    }
 
     if (outcome === 'NEED_AUTO_REFUND') {
-      const restorePriorStatus = () => {
-        this.deps.db
-          .update(orders)
-          .set({ status: 'CANCELLED', updatedAt: Date.now() })
-          .where(eq(orders.id, existing.id))
-          .run();
-      };
-
-      try {
-        const refundRes = await this.deps.payment.refundOrder({
-          orderNo: existing.orderNo,
-          refundNo: generateId('rf'),
-          totalCents: existing.totalCents,
-          refundCents: existing.totalCents,
-          reason: '超时回调门店已打烊自动退款',
-        });
-        if (!refundRes.success) {
-          restorePriorStatus();
-          console.error(
-            `[order-lifecycle] closed-store auto-refund failed for ${existing.orderNo}: ${refundRes.errorMessage ?? '支付网关异常'}`,
-          );
-          return { processed: true, autoRefunded: false, orderId: existing.id };
-        }
-        this.deps.db
-          .update(orders)
-          .set({
-            status: 'REFUNDED',
-            refundedCents: existing.totalCents,
-            wxRefundId: refundRes.refundId,
-            refundedAt: Date.now(),
-            updatedAt: Date.now(),
-          })
-          .where(eq(orders.id, existing.id))
-          .run();
-        return { processed: true, autoRefunded: true, orderId: existing.id };
-      } catch (err) {
-        restorePriorStatus();
-        console.error(`[order-lifecycle] closed-store auto-refund threw for ${existing.orderNo}:`, err);
-        return { processed: true, autoRefunded: false, orderId: existing.id };
-      }
+      const charged = this.deps.db.select().from(orders).where(eq(orders.id, existing.id)).get()!;
+      return this.completeAutoRefund(charged);
     }
 
     // 异步广播吧台 + 异步投递云打印（不阻塞支付回调返回）
@@ -340,6 +334,57 @@ export class OrderLifecycleService {
     void this.deps.printer.dispatchOrderPrintJobs(existing.id);
 
     return { processed: true, orderId: existing.id };
+  }
+
+  private async completeAutoRefund(
+    order: typeof orders.$inferSelect,
+  ): Promise<{ processed: boolean; autoRefunded: boolean; orderId: string }> {
+    if (order.status === 'REFUNDED') {
+      return { processed: true, autoRefunded: true, orderId: order.id };
+    }
+    if (order.wxRefundId && (order.refundedCents ?? 0) > 0) {
+      const now = Date.now();
+      this.deps.db
+        .update(orders)
+        .set({ status: 'REFUNDED', refundedAt: order.refundedAt ?? now, updatedAt: now })
+        .where(eq(orders.id, order.id))
+        .run();
+      return { processed: true, autoRefunded: true, orderId: order.id };
+    }
+
+    const refundCents = order.paidCents || order.totalCents;
+    const reason = order.refundReason || '超时回调门店已打烊自动退款';
+    try {
+      const refundRes = await this.deps.payment.refundOrder({
+        orderNo: order.orderNo,
+        refundNo: `rf_${order.id}`,
+        totalCents: order.totalCents,
+        refundCents,
+        reason,
+      });
+      if (!refundRes.success) {
+        console.error(
+          `[order-lifecycle] closed-store auto-refund failed for ${order.orderNo}: ${refundRes.errorMessage ?? '支付网关异常'}`,
+        );
+        return { processed: false, autoRefunded: false, orderId: order.id };
+      }
+      const now = Date.now();
+      this.deps.db
+        .update(orders)
+        .set({
+          status: 'REFUNDED',
+          refundedCents: refundCents,
+          wxRefundId: refundRes.refundId,
+          refundedAt: now,
+          updatedAt: now,
+        })
+        .where(eq(orders.id, order.id))
+        .run();
+      return { processed: true, autoRefunded: true, orderId: order.id };
+    } catch (err) {
+      console.error(`[order-lifecycle] closed-store auto-refund threw for ${order.orderNo}:`, err);
+      return { processed: false, autoRefunded: false, orderId: order.id };
+    }
   }
 
   async advanceOrderStatus(orderId: string, targetStatus: OrderStatus) {

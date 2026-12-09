@@ -209,7 +209,7 @@ describe('OrderLifecycleService', () => {
     }
   });
 
-  it('restores CANCELLED and does not claim autoRefunded when closed-store refund gateway fails', async () => {
+  it('keeps REFUNDING and does not claim processed when closed-store refund gateway fails', async () => {
     const config = loadConfig({ PAYMENT_MODE: 'mock', MOCK_WX_LOGIN: 'true' });
     const failing = withRefundBehavior(createPaymentProvider(config), async () => ({
       success: false,
@@ -235,11 +235,12 @@ describe('OrderLifecycleService', () => {
         paidCents: 1800,
         transactionId: 'tx_late_closed_fail',
       });
-      expect(result.autoRefunded).not.toBe(true);
+      expect(result.processed).toBe(false);
+      expect(result.autoRefunded).toBe(false);
 
       const stuck = db.select().from(orders).where(eq(orders.id, r.order.id)).get()!;
-      expect(stuck.status).toBe('CANCELLED');
-      expect(stuck.status).not.toBe('REFUNDING');
+      expect(stuck.status).toBe('REFUNDING');
+      expect(stuck.status).not.toBe('CANCELLED');
       expect(stuck.paidCents).toBe(1800);
       expect(stuck.pickupCode).toBeNull();
     } finally {
@@ -247,7 +248,7 @@ describe('OrderLifecycleService', () => {
     }
   });
 
-  it('restores CANCELLED when closed-store auto-refund throws', async () => {
+  it('keeps REFUNDING when closed-store auto-refund throws', async () => {
     const config = loadConfig({ PAYMENT_MODE: 'mock', MOCK_WX_LOGIN: 'true' });
     const throwing = withRefundBehavior(createPaymentProvider(config), async () => {
       throw new Error('network timeout');
@@ -271,11 +272,110 @@ describe('OrderLifecycleService', () => {
         paidCents: 1800,
         transactionId: 'tx_late_closed_throw',
       });
-      expect(result.autoRefunded).not.toBe(true);
+      expect(result.processed).toBe(false);
+      expect(result.autoRefunded).toBe(false);
 
-      const restored = db.select().from(orders).where(eq(orders.id, r.order.id)).get()!;
-      expect(restored.status).toBe('CANCELLED');
-      expect(restored.status).not.toBe('REFUNDING');
+      const stuck = db.select().from(orders).where(eq(orders.id, r.order.id)).get()!;
+      expect(stuck.status).toBe('REFUNDING');
+      expect(stuck.status).not.toBe('CANCELLED');
+      expect(stuck.paidCents).toBe(1800);
+    } finally {
+      close();
+    }
+  });
+
+  it('retries REFUNDING after closed-store refund failure even if store reopens', async () => {
+    const config = loadConfig({ PAYMENT_MODE: 'mock', MOCK_WX_LOGIN: 'true' });
+    let attempts = 0;
+    const refundNos: string[] = [];
+    const flaky = withRefundBehavior(createPaymentProvider(config), async (params) => {
+      attempts += 1;
+      refundNos.push(params.refundNo);
+      if (attempts === 1) {
+        return { success: false, refundId: '', errorMessage: 'gateway down' };
+      }
+      return { success: true, refundId: `mock_refund_${params.refundNo}` };
+    });
+    const { svc, db, close } = await setup(flaky);
+    try {
+      const r = await svc.createOrder({
+        storeId: DEFAULT_STORE_ID,
+        customerId: 'cust_1',
+        openid: 'mock_openid_1',
+        diningType: 'TAKEAWAY',
+        subscribeGranted: false,
+        items: [{ productId: 'prod_croissant', quantity: 1, optionItemIds: [] }],
+      });
+
+      expect(svc.expireOverdueOrders(Date.now() + 20 * 60 * 1000)).toBe(1);
+      db.update(stores).set({ isOpen: 0 }).where(eq(stores.id, DEFAULT_STORE_ID)).run();
+
+      const first = await svc.handlePaymentSuccess({
+        orderNo: r.order.orderNo,
+        paidCents: 1800,
+        transactionId: 'tx_late_closed_retry',
+      });
+      expect(first.processed).toBe(false);
+      expect(first.autoRefunded).toBe(false);
+      expect(db.select().from(orders).where(eq(orders.id, r.order.id)).get()!.status).toBe(
+        'REFUNDING',
+      );
+
+      db.update(stores).set({ isOpen: 1 }).where(eq(stores.id, DEFAULT_STORE_ID)).run();
+
+      const second = await svc.handlePaymentSuccess({
+        orderNo: r.order.orderNo,
+        paidCents: 1800,
+        transactionId: 'tx_late_closed_retry',
+      });
+      expect(second.processed).toBe(true);
+      expect(second.autoRefunded).toBe(true);
+
+      const done = db.select().from(orders).where(eq(orders.id, r.order.id)).get()!;
+      expect(done.status).toBe('REFUNDED');
+      expect(done.status).not.toBe('PAID_WAITING');
+      expect(done.pickupCode).toBeNull();
+      expect(done.refundedCents).toBe(1800);
+      expect(refundNos).toEqual([`rf_${r.order.id}`, `rf_${r.order.id}`]);
+    } finally {
+      close();
+    }
+  });
+
+  it('auto-refunds a charged CANCELLED order even when the store is open', async () => {
+    const { svc, db, close } = await setup();
+    try {
+      const r = await svc.createOrder({
+        storeId: DEFAULT_STORE_ID,
+        customerId: 'cust_1',
+        openid: 'mock_openid_1',
+        diningType: 'TAKEAWAY',
+        subscribeGranted: false,
+        items: [{ productId: 'prod_croissant', quantity: 1, optionItemIds: [] }],
+      });
+
+      expect(svc.expireOverdueOrders(Date.now() + 20 * 60 * 1000)).toBe(1);
+      db.update(orders)
+        .set({
+          paidCents: 1800,
+          wxTransactionId: 'tx_already_captured',
+          paidAt: Date.now(),
+        })
+        .where(eq(orders.id, r.order.id))
+        .run();
+
+      const result = await svc.handlePaymentSuccess({
+        orderNo: r.order.orderNo,
+        paidCents: 1800,
+        transactionId: 'tx_already_captured',
+      });
+      expect(result.processed).toBe(true);
+      expect(result.autoRefunded).toBe(true);
+
+      const refunded = db.select().from(orders).where(eq(orders.id, r.order.id)).get()!;
+      expect(refunded.status).toBe('REFUNDED');
+      expect(refunded.status).not.toBe('PAID_WAITING');
+      expect(refunded.pickupCode).toBeNull();
     } finally {
       close();
     }
