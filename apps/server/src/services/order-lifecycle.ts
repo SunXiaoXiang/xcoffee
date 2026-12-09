@@ -290,14 +290,29 @@ export class OrderLifecycleService {
     }
 
     if (outcome === 'NEED_AUTO_REFUND') {
-      const refundRes = await this.deps.payment.refundOrder({
-        orderNo: existing.orderNo,
-        refundNo: generateId('rf'),
-        totalCents: existing.totalCents,
-        refundCents: existing.totalCents,
-        reason: '超时回调门店已打烊自动退款',
-      });
-      if (refundRes.success) {
+      const restorePriorStatus = () => {
+        this.deps.db
+          .update(orders)
+          .set({ status: 'CANCELLED', updatedAt: Date.now() })
+          .where(eq(orders.id, existing.id))
+          .run();
+      };
+
+      try {
+        const refundRes = await this.deps.payment.refundOrder({
+          orderNo: existing.orderNo,
+          refundNo: generateId('rf'),
+          totalCents: existing.totalCents,
+          refundCents: existing.totalCents,
+          reason: '超时回调门店已打烊自动退款',
+        });
+        if (!refundRes.success) {
+          restorePriorStatus();
+          console.error(
+            `[order-lifecycle] closed-store auto-refund failed for ${existing.orderNo}: ${refundRes.errorMessage ?? '支付网关异常'}`,
+          );
+          return { processed: true, autoRefunded: false, orderId: existing.id };
+        }
         this.deps.db
           .update(orders)
           .set({
@@ -309,8 +324,12 @@ export class OrderLifecycleService {
           })
           .where(eq(orders.id, existing.id))
           .run();
+        return { processed: true, autoRefunded: true, orderId: existing.id };
+      } catch (err) {
+        restorePriorStatus();
+        console.error(`[order-lifecycle] closed-store auto-refund threw for ${existing.orderNo}:`, err);
+        return { processed: true, autoRefunded: false, orderId: existing.id };
       }
-      return { processed: true, autoRefunded: true, orderId: existing.id };
     }
 
     // 异步广播吧台 + 异步投递云打印（不阻塞支付回调返回）
@@ -401,20 +420,33 @@ export class OrderLifecycleService {
       throw new BusinessError('订单状态正在变更，请重试', 409);
     }
 
-    const refundRes = await this.deps.payment.refundOrder({
-      orderNo: order.orderNo,
-      refundNo: generateId('rf'),
-      totalCents: order.paidCents || order.totalCents,
-      refundCents: order.paidCents || order.totalCents,
-      reason,
-    });
-
-    if (!refundRes.success) {
+    const restoreOriginalStatus = () => {
       this.deps.db
         .update(orders)
         .set({ status: originalStatus, updatedAt: Date.now() })
         .where(eq(orders.id, orderId))
         .run();
+    };
+
+    let refundRes: Awaited<ReturnType<PaymentProvider['refundOrder']>>;
+    try {
+      refundRes = await this.deps.payment.refundOrder({
+        orderNo: order.orderNo,
+        refundNo: generateId('rf'),
+        totalCents: order.paidCents || order.totalCents,
+        refundCents: order.paidCents || order.totalCents,
+        reason,
+      });
+    } catch (err) {
+      restoreOriginalStatus();
+      throw new BusinessError(
+        `退款失败: ${err instanceof Error ? err.message : '支付网关异常'}`,
+        400,
+      );
+    }
+
+    if (!refundRes.success) {
+      restoreOriginalStatus();
       throw new BusinessError(`退款失败: ${refundRes.errorMessage ?? '支付网关异常'}`, 400);
     }
 

@@ -6,12 +6,25 @@ import { DEFAULT_STORE_ID, customers, orders, stores } from '../src/db/schema.js
 import { seedDatabase } from '../src/db/seed.js';
 import { SseHub } from '../src/lib/sse.js';
 import { OrderLifecycleService } from '../src/services/order-lifecycle.js';
-import { createPaymentProvider } from '../src/services/payment.js';
+import { createPaymentProvider, type PaymentProvider } from '../src/services/payment.js';
 import { PrinterService } from '../src/services/printer.js';
 import { WechatService } from '../src/services/wechat.js';
 
+function withRefundBehavior(
+  base: PaymentProvider,
+  refundOrder: PaymentProvider['refundOrder'],
+): PaymentProvider {
+  return {
+    mode: base.mode,
+    createJsapiPayment: (params) => base.createJsapiPayment(params),
+    verifyAndParseWebhook: (headers, rawBody) => base.verifyAndParseWebhook(headers, rawBody),
+    queryOrderPayment: (orderNo) => base.queryOrderPayment(orderNo),
+    refundOrder,
+  };
+}
+
 describe('OrderLifecycleService', () => {
-  const setup = async () => {
+  const setup = async (paymentOverride?: PaymentProvider) => {
     const handle = createDatabase(':memory:');
     await seedDatabase(handle.db);
     // 放宽营业时段至全天，避免测试受当前时钟影响
@@ -27,7 +40,7 @@ describe('OrderLifecycleService', () => {
 
     const config = loadConfig({ PAYMENT_MODE: 'mock', MOCK_WX_LOGIN: 'true' });
     const sse = new SseHub();
-    const payment = createPaymentProvider(config);
+    const payment = paymentOverride ?? createPaymentProvider(config);
     const printer = new PrinterService(handle.db, sse, { retryDelaysMs: [1, 1] });
     const wechat = new WechatService(config);
     const svc = new OrderLifecycleService({
@@ -158,6 +171,142 @@ describe('OrderLifecycleService', () => {
           items: [{ productId: 'prod_croissant', quantity: 1, optionItemIds: [] }],
         }),
       ).rejects.toThrow(/已打烊/);
+    } finally {
+      close();
+    }
+  });
+
+  it('auto-refunds expired order when late payment arrives after store closed', async () => {
+    const { svc, db, close } = await setup();
+    try {
+      const r = await svc.createOrder({
+        storeId: DEFAULT_STORE_ID,
+        customerId: 'cust_1',
+        openid: 'mock_openid_1',
+        diningType: 'TAKEAWAY',
+        subscribeGranted: false,
+        items: [{ productId: 'prod_croissant', quantity: 1, optionItemIds: [] }],
+      });
+
+      expect(svc.expireOverdueOrders(Date.now() + 20 * 60 * 1000)).toBe(1);
+      db.update(stores).set({ isOpen: 0 }).where(eq(stores.id, DEFAULT_STORE_ID)).run();
+
+      const result = await svc.handlePaymentSuccess({
+        orderNo: r.order.orderNo,
+        paidCents: 1800,
+        transactionId: 'tx_late_closed',
+      });
+      expect(result.processed).toBe(true);
+      expect(result.autoRefunded).toBe(true);
+
+      const refunded = db.select().from(orders).where(eq(orders.id, r.order.id)).get()!;
+      expect(refunded.status).toBe('REFUNDED');
+      expect(refunded.refundedCents).toBe(1800);
+      expect(refunded.paidCents).toBe(1800);
+      expect(refunded.pickupCode).toBeNull();
+    } finally {
+      close();
+    }
+  });
+
+  it('restores CANCELLED and does not claim autoRefunded when closed-store refund gateway fails', async () => {
+    const config = loadConfig({ PAYMENT_MODE: 'mock', MOCK_WX_LOGIN: 'true' });
+    const failing = withRefundBehavior(createPaymentProvider(config), async () => ({
+      success: false,
+      refundId: '',
+      errorMessage: 'gateway down',
+    }));
+    const { svc, db, close } = await setup(failing);
+    try {
+      const r = await svc.createOrder({
+        storeId: DEFAULT_STORE_ID,
+        customerId: 'cust_1',
+        openid: 'mock_openid_1',
+        diningType: 'TAKEAWAY',
+        subscribeGranted: false,
+        items: [{ productId: 'prod_croissant', quantity: 1, optionItemIds: [] }],
+      });
+
+      expect(svc.expireOverdueOrders(Date.now() + 20 * 60 * 1000)).toBe(1);
+      db.update(stores).set({ isOpen: 0 }).where(eq(stores.id, DEFAULT_STORE_ID)).run();
+
+      const result = await svc.handlePaymentSuccess({
+        orderNo: r.order.orderNo,
+        paidCents: 1800,
+        transactionId: 'tx_late_closed_fail',
+      });
+      expect(result.autoRefunded).not.toBe(true);
+
+      const stuck = db.select().from(orders).where(eq(orders.id, r.order.id)).get()!;
+      expect(stuck.status).toBe('CANCELLED');
+      expect(stuck.status).not.toBe('REFUNDING');
+      expect(stuck.paidCents).toBe(1800);
+      expect(stuck.pickupCode).toBeNull();
+    } finally {
+      close();
+    }
+  });
+
+  it('restores CANCELLED when closed-store auto-refund throws', async () => {
+    const config = loadConfig({ PAYMENT_MODE: 'mock', MOCK_WX_LOGIN: 'true' });
+    const throwing = withRefundBehavior(createPaymentProvider(config), async () => {
+      throw new Error('network timeout');
+    });
+    const { svc, db, close } = await setup(throwing);
+    try {
+      const r = await svc.createOrder({
+        storeId: DEFAULT_STORE_ID,
+        customerId: 'cust_1',
+        openid: 'mock_openid_1',
+        diningType: 'TAKEAWAY',
+        subscribeGranted: false,
+        items: [{ productId: 'prod_croissant', quantity: 1, optionItemIds: [] }],
+      });
+
+      expect(svc.expireOverdueOrders(Date.now() + 20 * 60 * 1000)).toBe(1);
+      db.update(stores).set({ isOpen: 0 }).where(eq(stores.id, DEFAULT_STORE_ID)).run();
+
+      const result = await svc.handlePaymentSuccess({
+        orderNo: r.order.orderNo,
+        paidCents: 1800,
+        transactionId: 'tx_late_closed_throw',
+      });
+      expect(result.autoRefunded).not.toBe(true);
+
+      const restored = db.select().from(orders).where(eq(orders.id, r.order.id)).get()!;
+      expect(restored.status).toBe('CANCELLED');
+      expect(restored.status).not.toBe('REFUNDING');
+    } finally {
+      close();
+    }
+  });
+
+  it('rolls back REFUNDING when refundFullOrder gateway throws', async () => {
+    const config = loadConfig({ PAYMENT_MODE: 'mock', MOCK_WX_LOGIN: 'true' });
+    const throwing = withRefundBehavior(createPaymentProvider(config), async () => {
+      throw new Error('network timeout');
+    });
+    const { svc, db, close } = await setup(throwing);
+    try {
+      const r = await svc.createOrder({
+        storeId: DEFAULT_STORE_ID,
+        customerId: 'cust_1',
+        openid: 'mock_openid_1',
+        diningType: 'TAKEAWAY',
+        subscribeGranted: false,
+        items: [{ productId: 'prod_croissant', quantity: 1, optionItemIds: [] }],
+      });
+      await svc.handlePaymentSuccess({
+        orderNo: r.order.orderNo,
+        paidCents: 1800,
+        transactionId: 'tx_refund_throw',
+      });
+
+      await expect(svc.refundFullOrder(r.order.id, '顾客改单')).rejects.toThrow(/退款失败: network timeout/);
+
+      const restored = db.select().from(orders).where(eq(orders.id, r.order.id)).get()!;
+      expect(restored.status).toBe('PAID_WAITING');
+      expect(restored.status).not.toBe('REFUNDING');
     } finally {
       close();
     }
