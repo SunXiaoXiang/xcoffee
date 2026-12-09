@@ -35,6 +35,9 @@ export class BusinessError extends Error {
   }
 }
 
+/** Closed-store / charged-cancel auto-refund. Distinguishes from staff-initiated REFUNDING. */
+const AUTO_REFUND_REASON = '超时回调门店已打烊自动退款';
+
 export interface CreateOrderInput {
   storeId: string;
   customerId: string;
@@ -231,10 +234,9 @@ export class OrderLifecycleService {
     let outcome: 'PROCESSED' | 'IDEMPOTENT_SKIP' | 'NEED_AUTO_REFUND' | 'ALREADY_REFUNDED' =
       'IDEMPOTENT_SKIP';
     let assignedPickupCode: string | null = null;
-    const autoRefundReason = '超时回调门店已打烊自动退款';
 
     const lockChargedOrderForRefund = (fromStatus: 'CANCELLED' | 'REFUNDING') => {
-      this.deps.sqlite
+      const locked = this.deps.sqlite
         .prepare(
           `UPDATE orders
            SET status = 'REFUNDING',
@@ -249,12 +251,21 @@ export class OrderLifecycleService {
           params.paidCents,
           params.transactionId,
           now,
-          autoRefundReason,
+          AUTO_REFUND_REASON,
           now,
           existing.id,
           fromStatus,
         );
-      outcome = 'NEED_AUTO_REFUND';
+      if (locked.changes === 1) {
+        outcome = 'NEED_AUTO_REFUND';
+        return;
+      }
+      const after = this.deps.db.select().from(orders).where(eq(orders.id, existing.id)).get();
+      if (after?.status === 'REFUNDED') {
+        outcome = 'ALREADY_REFUNDED';
+      } else if (after?.status === 'REFUNDING' && after.refundReason === AUTO_REFUND_REASON) {
+        outcome = 'NEED_AUTO_REFUND';
+      }
     };
 
     const tx = this.deps.sqlite.transaction(() => {
@@ -282,8 +293,9 @@ export class OrderLifecycleService {
         outcome = 'ALREADY_REFUNDED';
         return;
       }
-      if (current.status === 'REFUNDING') {
-        lockChargedOrderForRefund('REFUNDING');
+      // Staff-initiated REFUNDING must not be hijacked by payment-success auto-refund.
+      if (current.status === 'REFUNDING' && current.refundReason === AUTO_REFUND_REASON) {
+        outcome = 'NEED_AUTO_REFUND';
         return;
       }
       if (current.status === 'CANCELLED') {
@@ -336,54 +348,94 @@ export class OrderLifecycleService {
     return { processed: true, orderId: existing.id };
   }
 
+  private casCompleteRefunded(
+    orderId: string,
+    patch: {
+      refundedCents?: number;
+      wxRefundId?: string | null;
+      refundedAt: number;
+    },
+  ): boolean {
+    const now = Date.now();
+    const res = this.deps.db
+      .update(orders)
+      .set({
+        status: 'REFUNDED',
+        ...(patch.refundedCents !== undefined ? { refundedCents: patch.refundedCents } : {}),
+        ...(patch.wxRefundId !== undefined ? { wxRefundId: patch.wxRefundId } : {}),
+        refundedAt: patch.refundedAt,
+        updatedAt: now,
+      })
+      .where(and(eq(orders.id, orderId), eq(orders.status, 'REFUNDING')))
+      .run();
+    return res.changes === 1;
+  }
+
+  private refundConflictResult(
+    orderId: string,
+  ): { processed: boolean; autoRefunded: boolean; orderId: string } {
+    const after = this.deps.db.select().from(orders).where(eq(orders.id, orderId)).get();
+    if (after?.status === 'REFUNDED') {
+      return { processed: true, autoRefunded: true, orderId };
+    }
+    return { processed: false, autoRefunded: false, orderId };
+  }
+
   private async completeAutoRefund(
     order: typeof orders.$inferSelect,
   ): Promise<{ processed: boolean; autoRefunded: boolean; orderId: string }> {
-    if (order.status === 'REFUNDED') {
-      return { processed: true, autoRefunded: true, orderId: order.id };
+    const latest = this.deps.db.select().from(orders).where(eq(orders.id, order.id)).get();
+    if (!latest) {
+      return { processed: false, autoRefunded: false, orderId: order.id };
     }
-    if (order.wxRefundId && (order.refundedCents ?? 0) > 0) {
+    if (latest.status === 'REFUNDED') {
+      return { processed: true, autoRefunded: true, orderId: latest.id };
+    }
+    if (latest.status !== 'REFUNDING' || latest.refundReason !== AUTO_REFUND_REASON) {
+      return { processed: false, autoRefunded: false, orderId: latest.id };
+    }
+    if (latest.wxRefundId && (latest.refundedCents ?? 0) > 0) {
       const now = Date.now();
-      this.deps.db
-        .update(orders)
-        .set({ status: 'REFUNDED', refundedAt: order.refundedAt ?? now, updatedAt: now })
-        .where(eq(orders.id, order.id))
-        .run();
-      return { processed: true, autoRefunded: true, orderId: order.id };
+      if (
+        !this.casCompleteRefunded(latest.id, {
+          refundedAt: latest.refundedAt ?? now,
+        })
+      ) {
+        return this.refundConflictResult(latest.id);
+      }
+      return { processed: true, autoRefunded: true, orderId: latest.id };
     }
 
-    const refundCents = order.paidCents || order.totalCents;
-    const reason = order.refundReason || '超时回调门店已打烊自动退款';
+    const refundCents = latest.paidCents || latest.totalCents;
+    const reason = latest.refundReason || AUTO_REFUND_REASON;
     try {
       const refundRes = await this.deps.payment.refundOrder({
-        orderNo: order.orderNo,
-        refundNo: `rf_${order.id}`,
-        totalCents: order.totalCents,
+        orderNo: latest.orderNo,
+        refundNo: `rf_${latest.id}`,
+        totalCents: latest.totalCents,
         refundCents,
         reason,
       });
       if (!refundRes.success) {
         console.error(
-          `[order-lifecycle] closed-store auto-refund failed for ${order.orderNo}: ${refundRes.errorMessage ?? '支付网关异常'}`,
+          `[order-lifecycle] closed-store auto-refund failed for ${latest.orderNo}: ${refundRes.errorMessage ?? '支付网关异常'}`,
         );
-        return { processed: false, autoRefunded: false, orderId: order.id };
+        return { processed: false, autoRefunded: false, orderId: latest.id };
       }
       const now = Date.now();
-      this.deps.db
-        .update(orders)
-        .set({
-          status: 'REFUNDED',
+      if (
+        !this.casCompleteRefunded(latest.id, {
           refundedCents: refundCents,
           wxRefundId: refundRes.refundId,
           refundedAt: now,
-          updatedAt: now,
         })
-        .where(eq(orders.id, order.id))
-        .run();
-      return { processed: true, autoRefunded: true, orderId: order.id };
+      ) {
+        return this.refundConflictResult(latest.id);
+      }
+      return { processed: true, autoRefunded: true, orderId: latest.id };
     } catch (err) {
-      console.error(`[order-lifecycle] closed-store auto-refund threw for ${order.orderNo}:`, err);
-      return { processed: false, autoRefunded: false, orderId: order.id };
+      console.error(`[order-lifecycle] closed-store auto-refund threw for ${latest.orderNo}:`, err);
+      return { processed: false, autoRefunded: false, orderId: latest.id };
     }
   }
 
@@ -466,18 +518,21 @@ export class OrderLifecycleService {
     }
 
     const restoreOriginalStatus = () => {
-      this.deps.db
+      const restored = this.deps.db
         .update(orders)
         .set({ status: originalStatus, updatedAt: Date.now() })
-        .where(eq(orders.id, orderId))
+        .where(and(eq(orders.id, orderId), eq(orders.status, 'REFUNDING')))
         .run();
+      if (restored.changes === 0) {
+        throw new BusinessError('订单状态正在变更，请重试', 409);
+      }
     };
 
     let refundRes: Awaited<ReturnType<PaymentProvider['refundOrder']>>;
     try {
       refundRes = await this.deps.payment.refundOrder({
         orderNo: order.orderNo,
-        refundNo: generateId('rf'),
+        refundNo: `rf_${order.id}`,
         totalCents: order.paidCents || order.totalCents,
         refundCents: order.paidCents || order.totalCents,
         reason,
@@ -496,7 +551,7 @@ export class OrderLifecycleService {
     }
 
     const now = Date.now();
-    this.deps.db
+    const completed = this.deps.db
       .update(orders)
       .set({
         status: 'REFUNDED',
@@ -505,8 +560,14 @@ export class OrderLifecycleService {
         refundedAt: now,
         updatedAt: now,
       })
-      .where(eq(orders.id, orderId))
+      .where(and(eq(orders.id, orderId), eq(orders.status, 'REFUNDING')))
       .run();
+    if (completed.changes === 0) {
+      const after = this.deps.db.select().from(orders).where(eq(orders.id, orderId)).get();
+      if (after?.status !== 'REFUNDED') {
+        throw new BusinessError('订单状态正在变更，请重试', 409);
+      }
+    }
 
     const updated = this.deps.db.select().from(orders).where(eq(orders.id, orderId)).get()!;
     this.deps.sse.broadcast(order.storeId, 'ORDER_UPDATED', {

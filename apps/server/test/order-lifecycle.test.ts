@@ -411,4 +411,141 @@ describe('OrderLifecycleService', () => {
       close();
     }
   });
+
+  it('uses a stable refundNo for staff refundFullOrder', async () => {
+    const config = loadConfig({ PAYMENT_MODE: 'mock', MOCK_WX_LOGIN: 'true' });
+    const refundNos: string[] = [];
+    const capturing = withRefundBehavior(createPaymentProvider(config), async (params) => {
+      refundNos.push(params.refundNo);
+      return { success: true, refundId: `mock_refund_${params.refundNo}` };
+    });
+    const { svc, close } = await setup(capturing);
+    try {
+      const r = await svc.createOrder({
+        storeId: DEFAULT_STORE_ID,
+        customerId: 'cust_1',
+        openid: 'mock_openid_1',
+        diningType: 'TAKEAWAY',
+        subscribeGranted: false,
+        items: [{ productId: 'prod_croissant', quantity: 1, optionItemIds: [] }],
+      });
+      await svc.handlePaymentSuccess({
+        orderNo: r.order.orderNo,
+        paidCents: 1800,
+        transactionId: 'tx_staff_rf_no',
+      });
+
+      const refunded = await svc.refundFullOrder(r.order.id, '顾客临时有事');
+      expect(refunded.status).toBe('REFUNDED');
+      expect(refundNos).toEqual([`rf_${r.order.id}`]);
+    } finally {
+      close();
+    }
+  });
+
+  it('does not auto-complete staff REFUNDING on delayed payment webhook', async () => {
+    const config = loadConfig({ PAYMENT_MODE: 'mock', MOCK_WX_LOGIN: 'true' });
+    let refundCalls = 0;
+    const capturing = withRefundBehavior(createPaymentProvider(config), async (params) => {
+      refundCalls += 1;
+      return { success: true, refundId: `mock_refund_${params.refundNo}` };
+    });
+    const { svc, db, close } = await setup(capturing);
+    try {
+      const r = await svc.createOrder({
+        storeId: DEFAULT_STORE_ID,
+        customerId: 'cust_1',
+        openid: 'mock_openid_1',
+        diningType: 'TAKEAWAY',
+        subscribeGranted: false,
+        items: [{ productId: 'prod_croissant', quantity: 1, optionItemIds: [] }],
+      });
+      await svc.handlePaymentSuccess({
+        orderNo: r.order.orderNo,
+        paidCents: 1800,
+        transactionId: 'tx_staff_lock',
+      });
+      expect(refundCalls).toBe(0);
+
+      db.update(orders)
+        .set({ status: 'REFUNDING', refundReason: '顾客临时有事', updatedAt: Date.now() })
+        .where(eq(orders.id, r.order.id))
+        .run();
+
+      const result = await svc.handlePaymentSuccess({
+        orderNo: r.order.orderNo,
+        paidCents: 1800,
+        transactionId: 'tx_staff_lock',
+      });
+      expect(result.processed).toBe(false);
+      expect(result.autoRefunded).not.toBe(true);
+      expect(refundCalls).toBe(0);
+
+      const stuck = db.select().from(orders).where(eq(orders.id, r.order.id)).get()!;
+      expect(stuck.status).toBe('REFUNDING');
+      expect(stuck.refundReason).toBe('顾客临时有事');
+    } finally {
+      close();
+    }
+  });
+
+  it('staff refund restore does not overwrite REFUNDED when REFUNDING CAS misses', async () => {
+    const config = loadConfig({ PAYMENT_MODE: 'mock', MOCK_WX_LOGIN: 'true' });
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const hanging = withRefundBehavior(createPaymentProvider(config), async () => {
+      await held;
+      throw new Error('network timeout');
+    });
+    const { svc, db, close } = await setup(hanging);
+    try {
+      const r = await svc.createOrder({
+        storeId: DEFAULT_STORE_ID,
+        customerId: 'cust_1',
+        openid: 'mock_openid_1',
+        diningType: 'TAKEAWAY',
+        subscribeGranted: false,
+        items: [{ productId: 'prod_croissant', quantity: 1, optionItemIds: [] }],
+      });
+      await svc.handlePaymentSuccess({
+        orderNo: r.order.orderNo,
+        paidCents: 1800,
+        transactionId: 'tx_cas_restore',
+      });
+
+      const refundPromise = svc.refundFullOrder(r.order.id, '顾客改单');
+      const started = Date.now();
+      while (Date.now() - started < 2000) {
+        if (db.select().from(orders).where(eq(orders.id, r.order.id)).get()?.status === 'REFUNDING') {
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(db.select().from(orders).where(eq(orders.id, r.order.id)).get()!.status).toBe(
+        'REFUNDING',
+      );
+
+      db.update(orders)
+        .set({
+          status: 'REFUNDED',
+          refundedCents: 1800,
+          wxRefundId: 'mock_other_path',
+          refundedAt: Date.now(),
+          updatedAt: Date.now(),
+        })
+        .where(eq(orders.id, r.order.id))
+        .run();
+
+      release();
+      await expect(refundPromise).rejects.toThrow(/订单状态正在变更/);
+
+      const final = db.select().from(orders).where(eq(orders.id, r.order.id)).get()!;
+      expect(final.status).toBe('REFUNDED');
+      expect(final.status).not.toBe('PAID_WAITING');
+    } finally {
+      close();
+    }
+  });
 });
