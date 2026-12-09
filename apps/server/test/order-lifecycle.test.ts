@@ -1,0 +1,165 @@
+import { eq } from 'drizzle-orm';
+import { describe, expect, it } from 'vitest';
+import { loadConfig } from '../src/config.js';
+import { createDatabase } from '../src/db/client.js';
+import { DEFAULT_STORE_ID, customers, orders, stores } from '../src/db/schema.js';
+import { seedDatabase } from '../src/db/seed.js';
+import { SseHub } from '../src/lib/sse.js';
+import { OrderLifecycleService } from '../src/services/order-lifecycle.js';
+import { createPaymentProvider } from '../src/services/payment.js';
+import { PrinterService } from '../src/services/printer.js';
+import { WechatService } from '../src/services/wechat.js';
+
+describe('OrderLifecycleService', () => {
+  const setup = async () => {
+    const handle = createDatabase(':memory:');
+    await seedDatabase(handle.db);
+    // 放宽营业时段至全天，避免测试受当前时钟影响
+    handle.db
+      .update(stores)
+      .set({ businessHoursJson: JSON.stringify({ start: '00:00', end: '23:59' }) })
+      .where(eq(stores.id, DEFAULT_STORE_ID))
+      .run();
+    handle.db
+      .insert(customers)
+      .values({ id: 'cust_1', openid: 'mock_openid_1', createdAt: Date.now() })
+      .run();
+
+    const config = loadConfig({ PAYMENT_MODE: 'mock', MOCK_WX_LOGIN: 'true' });
+    const sse = new SseHub();
+    const payment = createPaymentProvider(config);
+    const printer = new PrinterService(handle.db, sse, { retryDelaysMs: [1, 1] });
+    const wechat = new WechatService(config);
+    const svc = new OrderLifecycleService({
+      db: handle.db,
+      sqlite: handle.sqlite,
+      payment,
+      printer,
+      wechat,
+      sse,
+    });
+    return { ...handle, svc, sse };
+  };
+
+  it('prices order authoritatively, allocates sequential pickup codes idempotently, and computes waiting cups', async () => {
+    const { svc, db, close } = await setup();
+    try {
+      // Order 1: 2 cups of large oat-milk iced latte -> (2600 + 300 + 500) * 2 = 6800
+      const r1 = await svc.createOrder({
+        storeId: DEFAULT_STORE_ID,
+        customerId: 'cust_1',
+        openid: 'mock_openid_1',
+        diningType: 'TAKEAWAY',
+        customerRemark: '少冰',
+        subscribeGranted: true,
+        items: [
+          {
+            productId: 'prod_latte',
+            quantity: 2,
+            optionItemIds: [
+              'opt_size_l',
+              'opt_temp_ice',
+              'opt_sugar_none',
+              'opt_bean_house',
+              'opt_milk_oat',
+            ],
+          },
+        ],
+      });
+      expect(r1.order.totalCents).toBe(6800);
+      expect(r1.order.pickupCode).toBeNull();
+
+      // Order 2: 1 croissant -> 1800
+      const r2 = await svc.createOrder({
+        storeId: DEFAULT_STORE_ID,
+        customerId: 'cust_1',
+        openid: 'mock_openid_1',
+        diningType: 'DINE_IN',
+        subscribeGranted: false,
+        items: [{ productId: 'prod_croissant', quantity: 1, optionItemIds: [] }],
+      });
+
+      // Duplicate payment callback on order 1 must stay strictly idempotent
+      await svc.handlePaymentSuccess({
+        orderNo: r1.order.orderNo,
+        paidCents: 6800,
+        transactionId: 'tx_1',
+      });
+      await svc.handlePaymentSuccess({
+        orderNo: r1.order.orderNo,
+        paidCents: 6800,
+        transactionId: 'tx_1',
+      });
+
+      await svc.handlePaymentSuccess({
+        orderNo: r2.order.orderNo,
+        paidCents: 1800,
+        transactionId: 'tx_2',
+      });
+
+      const o1 = db.select().from(orders).where(eq(orders.id, r1.order.id)).get()!;
+      const o2 = db.select().from(orders).where(eq(orders.id, r2.order.id)).get()!;
+      expect(o1.pickupCode).toBe('A001');
+      expect(o2.pickupCode).toBe('A002');
+
+      expect(svc.getGlobalWaitingCups(DEFAULT_STORE_ID)).toBe(3);
+      expect(svc.getAheadWaitingCups(DEFAULT_STORE_ID, o1)).toBe(0);
+      expect(svc.getAheadWaitingCups(DEFAULT_STORE_ID, o2)).toBe(2);
+
+      // Advance o1 to READY_FOR_PICKUP -> o2 ahead waiting cups drops to 0
+      await svc.advanceOrderStatus(o1.id, 'MAKING');
+      await svc.advanceOrderStatus(o1.id, 'READY_FOR_PICKUP');
+      expect(svc.getAheadWaitingCups(DEFAULT_STORE_ID, o2)).toBe(0);
+
+      // Full refund on o2
+      const refunded = await svc.refundFullOrder(o2.id, '顾客临时有事');
+      expect(refunded.status).toBe('REFUNDED');
+      expect(refunded.refundedCents).toBe(1800);
+    } finally {
+      close();
+    }
+  });
+
+  it('rejects ordering when store is closed and handles late payment webhook after timeout cancel', async () => {
+    const { svc, db, close } = await setup();
+    try {
+      const r = await svc.createOrder({
+        storeId: DEFAULT_STORE_ID,
+        customerId: 'cust_1',
+        openid: 'mock_openid_1',
+        diningType: 'TAKEAWAY',
+        subscribeGranted: false,
+        items: [{ productId: 'prod_croissant', quantity: 1, optionItemIds: [] }],
+      });
+
+      // Simulate timeout expiration -> CANCELLED
+      const expiredCount = svc.expireOverdueOrders(Date.now() + 20 * 60 * 1000);
+      expect(expiredCount).toBe(1);
+
+      // Late real payment arrives while store is still open -> recovers into PAID_WAITING with pickup code
+      await svc.handlePaymentSuccess({
+        orderNo: r.order.orderNo,
+        paidCents: 1800,
+        transactionId: 'tx_late',
+      });
+      const recovered = db.select().from(orders).where(eq(orders.id, r.order.id)).get()!;
+      expect(recovered.status).toBe('PAID_WAITING');
+      expect(recovered.pickupCode).toBe('A001');
+
+      // Close store -> new orders rejected
+      db.update(stores).set({ isOpen: 0 }).where(eq(stores.id, DEFAULT_STORE_ID)).run();
+      await expect(
+        svc.createOrder({
+          storeId: DEFAULT_STORE_ID,
+          customerId: 'cust_1',
+          openid: 'mock_openid_1',
+          diningType: 'TAKEAWAY',
+          subscribeGranted: false,
+          items: [{ productId: 'prod_croissant', quantity: 1, optionItemIds: [] }],
+        }),
+      ).rejects.toThrow(/已打烊/);
+    } finally {
+      close();
+    }
+  });
+});
