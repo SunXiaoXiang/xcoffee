@@ -442,7 +442,8 @@ export class OrderLifecycleService {
   async advanceOrderStatus(orderId: string, targetStatus: OrderStatus) {
     const order = this.deps.db.select().from(orders).where(eq(orders.id, orderId)).get();
     if (!order) throw new BusinessError('订单不存在', 404);
-    if (!canTransitionOrderStatus(order.status as OrderStatus, targetStatus)) {
+    const expectedStatus = order.status as OrderStatus;
+    if (!canTransitionOrderStatus(expectedStatus, targetStatus)) {
       throw new BusinessError(`订单当前状态「${order.status}」不允许变更为「${targetStatus}」`, 409);
     }
 
@@ -452,7 +453,15 @@ export class OrderLifecycleService {
     if (targetStatus === 'READY_FOR_PICKUP') patch.readyAt = now;
     if (targetStatus === 'COMPLETED') patch.completedAt = now;
 
-    this.deps.db.update(orders).set(patch).where(eq(orders.id, orderId)).run();
+    const cas = this.deps.db
+      .update(orders)
+      .set(patch)
+      .where(and(eq(orders.id, orderId), eq(orders.status, expectedStatus)))
+      .run();
+    if (cas.changes === 0) {
+      throw new BusinessError('订单状态正在变更，请重试', 409);
+    }
+
     const updated = this.deps.db.select().from(orders).where(eq(orders.id, orderId)).get()!;
     this.deps.sse.broadcast(order.storeId, 'ORDER_UPDATED', {
       orderId,

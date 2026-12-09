@@ -5,7 +5,7 @@ import { createDatabase } from '../src/db/client.js';
 import { DEFAULT_STORE_ID, customers, orders, stores } from '../src/db/schema.js';
 import { seedDatabase } from '../src/db/seed.js';
 import { SseHub } from '../src/lib/sse.js';
-import { OrderLifecycleService } from '../src/services/order-lifecycle.js';
+import { BusinessError, OrderLifecycleService } from '../src/services/order-lifecycle.js';
 import { createPaymentProvider, type PaymentProvider } from '../src/services/payment.js';
 import { PrinterService } from '../src/services/printer.js';
 import { WechatService } from '../src/services/wechat.js';
@@ -544,6 +544,67 @@ describe('OrderLifecycleService', () => {
       const final = db.select().from(orders).where(eq(orders.id, r.order.id)).get()!;
       expect(final.status).toBe('REFUNDED');
       expect(final.status).not.toBe('PAID_WAITING');
+    } finally {
+      close();
+    }
+  });
+
+  it('rejects barista advance with 409 while staff refund is in-flight, then completes to REFUNDED', async () => {
+    const config = loadConfig({ PAYMENT_MODE: 'mock', MOCK_WX_LOGIN: 'true' });
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const hanging = withRefundBehavior(createPaymentProvider(config), async (params) => {
+      await held;
+      return { success: true, refundId: `mock_refund_${params.refundNo}` };
+    });
+    const { svc, db, close } = await setup(hanging);
+    try {
+      const r = await svc.createOrder({
+        storeId: DEFAULT_STORE_ID,
+        customerId: 'cust_1',
+        openid: 'mock_openid_1',
+        diningType: 'TAKEAWAY',
+        subscribeGranted: false,
+        items: [{ productId: 'prod_croissant', quantity: 1, optionItemIds: [] }],
+      });
+      await svc.handlePaymentSuccess({
+        orderNo: r.order.orderNo,
+        paidCents: 1800,
+        transactionId: 'tx_cas_advance',
+      });
+
+      const refundPromise = svc.refundFullOrder(r.order.id, '顾客临时有事');
+      const started = Date.now();
+      while (Date.now() - started < 2000) {
+        if (db.select().from(orders).where(eq(orders.id, r.order.id)).get()?.status === 'REFUNDING') {
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(db.select().from(orders).where(eq(orders.id, r.order.id)).get()!.status).toBe(
+        'REFUNDING',
+      );
+
+      const err = await svc.advanceOrderStatus(r.order.id, 'MAKING').then(
+        () => {
+          throw new Error('expected advanceOrderStatus to reject');
+        },
+        (caught) => caught,
+      );
+      expect(err).toBeInstanceOf(BusinessError);
+      expect(err.statusCode).toBe(409);
+      expect(db.select().from(orders).where(eq(orders.id, r.order.id)).get()!.status).toBe(
+        'REFUNDING',
+      );
+
+      release();
+      const refunded = await refundPromise;
+      expect(refunded.status).toBe('REFUNDED');
+      expect(db.select().from(orders).where(eq(orders.id, r.order.id)).get()!.status).toBe(
+        'REFUNDED',
+      );
     } finally {
       close();
     }
