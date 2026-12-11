@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import type { AppConfig } from '../config.js';
@@ -13,6 +13,7 @@ import {
   products,
 } from '../db/schema.js';
 import { generateId } from '../lib/crypto.js';
+import { resolveUploadImageExtension } from '../lib/uploads.js';
 import { requireManager, requireStaffAuth } from '../middleware/auth.js';
 import { getMenuCatalog } from '../services/catalog.js';
 
@@ -64,15 +65,37 @@ const optionGroupSchema = z.object({
     .optional(),
 });
 
-const ALLOWED_IMAGE_MIME: Record<string, string> = {
-  'image/jpeg': '.jpg',
-  'image/png': '.png',
-  'image/webp': '.webp',
-};
-
 export function createAdminCatalogRoutes(deps: { db: AppDb; config: AppConfig }) {
   const app = new Hono();
   app.use('*', requireStaffAuth(deps.config.JWT_SECRET));
+
+  const categoryInStore = (id: string, storeId: string) =>
+    deps.db
+      .select()
+      .from(categories)
+      .where(and(eq(categories.id, id), eq(categories.storeId, storeId)))
+      .get();
+
+  const productInStore = (id: string, storeId: string) =>
+    deps.db
+      .select()
+      .from(products)
+      .where(and(eq(products.id, id), eq(products.storeId, storeId)))
+      .get();
+
+  const optionGroupInStore = (id: string, storeId: string) =>
+    deps.db
+      .select()
+      .from(optionGroups)
+      .where(and(eq(optionGroups.id, id), eq(optionGroups.storeId, storeId)))
+      .get();
+
+  const optionItemInStore = (id: string, storeId: string) => {
+    const item = deps.db.select().from(optionItems).where(eq(optionItems.id, id)).get();
+    if (!item) return null;
+    const group = optionGroupInStore(item.groupId, storeId);
+    return group ? item : null;
+  };
 
   // BARISTA & MANAGER: 查看目录 + 快捷估清
   app.get('/catalog', (c) => {
@@ -84,10 +107,11 @@ export function createAdminCatalogRoutes(deps: { db: AppDb; config: AppConfig })
     const body = z.object({ isSoldOut: z.boolean() }).safeParse(await c.req.json().catch(() => ({})));
     if (!body.success) return c.json({ error: '参数错误' }, 400);
     const id = c.req.param('id');
+    const storeId = c.get('staff').storeId;
     const res = deps.db
       .update(products)
       .set({ isSoldOut: body.data.isSoldOut ? 1 : 0, updatedAt: Date.now() })
-      .where(eq(products.id, id))
+      .where(and(eq(products.id, id), eq(products.storeId, storeId)))
       .run();
     if (res.changes === 0) return c.json({ error: '商品不存在' }, 404);
     return c.json({ id, isSoldOut: body.data.isSoldOut });
@@ -97,6 +121,8 @@ export function createAdminCatalogRoutes(deps: { db: AppDb; config: AppConfig })
     const body = z.object({ isSoldOut: z.boolean() }).safeParse(await c.req.json().catch(() => ({})));
     if (!body.success) return c.json({ error: '参数错误' }, 400);
     const id = c.req.param('id');
+    const storeId = c.get('staff').storeId;
+    if (!optionItemInStore(id, storeId)) return c.json({ error: '规格项不存在' }, 404);
     const res = deps.db
       .update(optionItems)
       .set({ isSoldOut: body.data.isSoldOut ? 1 : 0 })
@@ -128,20 +154,35 @@ export function createAdminCatalogRoutes(deps: { db: AppDb; config: AppConfig })
     const parsed = categorySchema.partial().safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) return c.json({ error: '分类参数错误' }, 400);
     const id = c.req.param('id');
+    const storeId = c.get('staff').storeId;
+    if (!categoryInStore(id, storeId)) return c.json({ error: '分类不存在' }, 404);
     const patch: Record<string, unknown> = {};
     if (parsed.data.name !== undefined) patch.name = parsed.data.name;
     if (parsed.data.sortOrder !== undefined) patch.sortOrder = parsed.data.sortOrder;
     if (parsed.data.isVisible !== undefined) patch.isVisible = parsed.data.isVisible ? 1 : 0;
-    const res = deps.db.update(categories).set(patch).where(eq(categories.id, id)).run();
+    const res = deps.db
+      .update(categories)
+      .set(patch)
+      .where(and(eq(categories.id, id), eq(categories.storeId, storeId)))
+      .run();
     if (res.changes === 0) return c.json({ error: '分类不存在' }, 404);
     return c.json({ id });
   });
 
   app.delete('/categories/:id', requireManager(), (c) => {
     const id = c.req.param('id');
-    const used = deps.db.select().from(products).where(eq(products.categoryId, id)).get();
+    const storeId = c.get('staff').storeId;
+    if (!categoryInStore(id, storeId)) return c.json({ error: '分类不存在' }, 404);
+    const used = deps.db
+      .select()
+      .from(products)
+      .where(and(eq(products.categoryId, id), eq(products.storeId, storeId)))
+      .get();
     if (used) return c.json({ error: '该分类下仍有商品，请先移走商品' }, 409);
-    deps.db.delete(categories).where(eq(categories.id, id)).run();
+    deps.db
+      .delete(categories)
+      .where(and(eq(categories.id, id), eq(categories.storeId, storeId)))
+      .run();
     return c.json({ deleted: true });
   });
 
@@ -152,12 +193,21 @@ export function createAdminCatalogRoutes(deps: { db: AppDb; config: AppConfig })
     const now = Date.now();
     const id = generateId('prod');
     const data = parsed.data;
+    const storeId = c.get('staff').storeId;
+    if (!categoryInStore(data.categoryId, storeId)) {
+      return c.json({ error: '分类不存在' }, 400);
+    }
+    for (const g of data.optionGroups) {
+      if (!optionGroupInStore(g.groupId, storeId)) {
+        return c.json({ error: '规格组不存在' }, 400);
+      }
+    }
 
     deps.db
       .insert(products)
       .values({
         id,
-        storeId: c.get('staff').storeId,
+        storeId,
         categoryId: data.categoryId,
         name: data.name,
         subtitle: data.subtitle ?? null,
@@ -193,10 +243,21 @@ export function createAdminCatalogRoutes(deps: { db: AppDb; config: AppConfig })
     const parsed = productSchema.partial().safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) return c.json({ error: '商品参数错误' }, 400);
     const id = c.req.param('id');
-    const existing = deps.db.select().from(products).where(eq(products.id, id)).get();
+    const storeId = c.get('staff').storeId;
+    const existing = productInStore(id, storeId);
     if (!existing) return c.json({ error: '商品不存在' }, 404);
 
     const data = parsed.data;
+    if (data.categoryId !== undefined && !categoryInStore(data.categoryId, storeId)) {
+      return c.json({ error: '分类不存在' }, 400);
+    }
+    if (data.optionGroups) {
+      for (const g of data.optionGroups) {
+        if (!optionGroupInStore(g.groupId, storeId)) {
+          return c.json({ error: '规格组不存在' }, 400);
+        }
+      }
+    }
     deps.db
       .update(products)
       .set({
@@ -212,7 +273,7 @@ export function createAdminCatalogRoutes(deps: { db: AppDb; config: AppConfig })
         sortOrder: data.sortOrder ?? existing.sortOrder,
         updatedAt: Date.now(),
       })
-      .where(eq(products.id, id))
+      .where(and(eq(products.id, id), eq(products.storeId, storeId)))
       .run();
 
     if (data.optionGroups) {
@@ -234,7 +295,13 @@ export function createAdminCatalogRoutes(deps: { db: AppDb; config: AppConfig })
   });
 
   app.delete('/products/:id', requireManager(), (c) => {
-    deps.db.delete(products).where(eq(products.id, c.req.param('id'))).run();
+    const id = c.req.param('id');
+    const storeId = c.get('staff').storeId;
+    const res = deps.db
+      .delete(products)
+      .where(and(eq(products.id, id), eq(products.storeId, storeId)))
+      .run();
+    if (res.changes === 0) return c.json({ error: '商品不存在' }, 404);
     return c.json({ deleted: true });
   });
 
@@ -279,7 +346,8 @@ export function createAdminCatalogRoutes(deps: { db: AppDb; config: AppConfig })
     const parsed = optionGroupSchema.partial().safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) return c.json({ error: '规格组参数错误' }, 400);
     const id = c.req.param('id');
-    const existing = deps.db.select().from(optionGroups).where(eq(optionGroups.id, id)).get();
+    const storeId = c.get('staff').storeId;
+    const existing = optionGroupInStore(id, storeId);
     if (!existing) return c.json({ error: '规格组不存在' }, 404);
 
     const data = parsed.data;
@@ -293,7 +361,7 @@ export function createAdminCatalogRoutes(deps: { db: AppDb; config: AppConfig })
         maxSelect: selType === 'SINGLE' ? 1 : (data.maxSelect ?? existing.maxSelect),
         sortOrder: data.sortOrder ?? existing.sortOrder,
       })
-      .where(eq(optionGroups.id, id))
+      .where(and(eq(optionGroups.id, id), eq(optionGroups.storeId, storeId)))
       .run();
 
     if (data.items) {
@@ -317,27 +385,33 @@ export function createAdminCatalogRoutes(deps: { db: AppDb; config: AppConfig })
   });
 
   app.delete('/option-groups/:id', requireManager(), (c) => {
-    deps.db.delete(optionGroups).where(eq(optionGroups.id, c.req.param('id'))).run();
+    const id = c.req.param('id');
+    const storeId = c.get('staff').storeId;
+    const res = deps.db
+      .delete(optionGroups)
+      .where(and(eq(optionGroups.id, id), eq(optionGroups.storeId, storeId)))
+      .run();
+    if (res.changes === 0) return c.json({ error: '规格组不存在' }, 404);
     return c.json({ deleted: true });
   });
 
-  // MANAGER ONLY: 图片安全上传（<= 2MB, jpg/png/webp）
+  // MANAGER ONLY: 图片安全上传（<= 2MB, jpg/png/webp + magic bytes）
   app.post('/uploads/image', requireManager(), async (c) => {
     const form = await c.req.parseBody();
     const file = form['file'];
     if (!(file instanceof File)) {
       return c.json({ error: '请上传图片文件字段 file' }, 400);
     }
-    const ext = ALLOWED_IMAGE_MIME[file.type];
-    if (!ext) {
-      return c.json({ error: '仅支持 JPG/PNG/WebP 图片格式' }, 400);
-    }
     if (file.size > 2 * 1024 * 1024) {
       return c.json({ error: '图片体积不能超过 2MB' }, 400);
     }
-    fs.mkdirSync(deps.config.UPLOAD_DIR, { recursive: true });
-    const filename = `${generateId('img')}${ext}`;
     const buf = Buffer.from(await file.arrayBuffer());
+    const resolved = resolveUploadImageExtension(file.type, buf);
+    if (!resolved.ok) {
+      return c.json({ error: resolved.error }, 400);
+    }
+    fs.mkdirSync(deps.config.UPLOAD_DIR, { recursive: true });
+    const filename = `${generateId('img')}${resolved.ext}`;
     fs.writeFileSync(path.join(deps.config.UPLOAD_DIR, filename), buf);
     return c.json({ url: `/uploads/${filename}` }, 201);
   });
