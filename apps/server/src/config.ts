@@ -6,6 +6,7 @@ const configSchema = z.object({
   DB_PATH: z.string().default('./data/xcoffee.db'),
   UPLOAD_DIR: z.string().default('./uploads'),
   ADMIN_DIST_DIR: z.string().default('../admin/dist'),
+  PUBLIC_BASE_URL: z.string().default('http://127.0.0.1:3000'),
   JWT_SECRET: z.string().min(16).default('xcoffee-dev-jwt-secret-please-change'),
   PAYMENT_MODE: z.enum(['mock', 'wechat_v3']).default('mock'),
   MOCK_WX_LOGIN: z
