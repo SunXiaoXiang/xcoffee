@@ -1,0 +1,41 @@
+@import url('https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,600;9..144,700&family=Source+Sans+3:wght@400;500;600;700&display=swap');
+@import 'tailwindcss';
+
+:root {
+  --color-brand: #3c2a21;
+  --color-cream: #faf7f2;
+  --color-accent: #c87d55;
+  --color-success: #2e7d5b;
+  --color-warning: #d97706;
+  --color-danger: #dc2626;
+  --font-display: 'Fraunces', 'Times New Roman', serif;
+  --font-body: 'Source Sans 3', 'Segoe UI', sans-serif;
+  color: var(--color-brand);
+  background-color: var(--color-cream);
+  font-family: var(--font-body);
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  min-height: 100%;
+}
+
+body {
+  margin: 0;
+  background:
+    radial-gradient(circle at top left, rgb(200 125 85 / 0.16), transparent 42%),
+    radial-gradient(circle at bottom right, rgb(60 42 33 / 0.08), transparent 46%),
+    var(--color-cream);
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
