@@ -143,16 +143,21 @@ export function createMpRoutes(deps: {
       return c.json({ error: '生产环境已禁用模拟支付' }, 403);
     }
     const customer = c.get('customer');
-    const order = deps.db.select().from(orders).where(eq(orders.id, c.req.param('id'))).get();
-    if (!order || order.customerId !== customer.customerId) {
-      return c.json({ error: '订单不存在' }, 404);
-    }
+    const order = deps.lifecycle.requireCustomerOrderForPay(
+      c.req.param('id'),
+      customer.customerId,
+      DEFAULT_STORE_ID,
+    );
     await deps.lifecycle.handlePaymentSuccess({
       orderNo: order.orderNo,
       paidCents: order.totalCents,
       transactionId: `mock_tx_${order.orderNo}`,
     });
-    const updated = deps.db.select().from(orders).where(eq(orders.id, order.id)).get()!;
+    const updated = deps.lifecycle.requireCustomerOrderForPay(
+      order.id,
+      customer.customerId,
+      DEFAULT_STORE_ID,
+    );
     const items = deps.db.select().from(orderItems).where(eq(orderItems.orderId, order.id)).all();
     return c.json({
       order: formatOrderWithItems(
@@ -165,10 +170,11 @@ export function createMpRoutes(deps: {
 
   app.post('/orders/:id/sync-payment', async (c) => {
     const customer = c.get('customer');
-    const order = deps.db.select().from(orders).where(eq(orders.id, c.req.param('id'))).get();
-    if (!order || order.customerId !== customer.customerId) {
-      return c.json({ error: '订单不存在' }, 404);
-    }
+    const order = deps.lifecycle.requireCustomerOrderForPay(
+      c.req.param('id'),
+      customer.customerId,
+      DEFAULT_STORE_ID,
+    );
     if (order.status === 'PENDING_PAYMENT' && deps.payment.mode === 'wechat_v3') {
       const queried = await deps.payment.queryOrderPayment(order.orderNo);
       if (queried.tradeState === 'SUCCESS' && queried.paidCents === order.totalCents) {
@@ -179,7 +185,11 @@ export function createMpRoutes(deps: {
         });
       }
     }
-    const latest = deps.db.select().from(orders).where(eq(orders.id, order.id)).get()!;
+    const latest = deps.lifecycle.requireCustomerOrderForPay(
+      order.id,
+      customer.customerId,
+      DEFAULT_STORE_ID,
+    );
     const items = deps.db.select().from(orderItems).where(eq(orderItems.orderId, order.id)).all();
     return c.json({
       order: formatOrderWithItems(
@@ -192,7 +202,11 @@ export function createMpRoutes(deps: {
 
   app.post('/orders/:id/cancel', (c) => {
     const customer = c.get('customer');
-    const updated = deps.lifecycle.cancelPendingOrder(c.req.param('id'), customer.customerId);
+    const updated = deps.lifecycle.cancelPendingOrder(
+      c.req.param('id'),
+      customer.customerId,
+      DEFAULT_STORE_ID,
+    );
     const items = deps.db.select().from(orderItems).where(eq(orderItems.orderId, updated.id)).all();
     return c.json({ order: formatOrderWithItems(updated, items, 0) });
   });

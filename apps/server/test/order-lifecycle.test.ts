@@ -120,12 +120,12 @@ describe('OrderLifecycleService', () => {
       expect(svc.getAheadWaitingCups(DEFAULT_STORE_ID, o2)).toBe(2);
 
       // Advance o1 to READY_FOR_PICKUP -> o2 ahead waiting cups drops to 0
-      await svc.advanceOrderStatus(o1.id, 'MAKING');
-      await svc.advanceOrderStatus(o1.id, 'READY_FOR_PICKUP');
+      await svc.advanceOrderStatus(o1.id, 'MAKING', DEFAULT_STORE_ID);
+      await svc.advanceOrderStatus(o1.id, 'READY_FOR_PICKUP', DEFAULT_STORE_ID);
       expect(svc.getAheadWaitingCups(DEFAULT_STORE_ID, o2)).toBe(0);
 
       // Full refund on o2
-      const refunded = await svc.refundFullOrder(o2.id, '顾客临时有事');
+      const refunded = await svc.refundFullOrder(o2.id, '顾客临时有事', DEFAULT_STORE_ID);
       expect(refunded.status).toBe('REFUNDED');
       expect(refunded.refundedCents).toBe(1800);
     } finally {
@@ -402,7 +402,7 @@ describe('OrderLifecycleService', () => {
         transactionId: 'tx_refund_throw',
       });
 
-      await expect(svc.refundFullOrder(r.order.id, '顾客改单')).rejects.toThrow(/退款失败: network timeout/);
+      await expect(svc.refundFullOrder(r.order.id, '顾客改单', DEFAULT_STORE_ID)).rejects.toThrow(/退款失败: network timeout/);
 
       const restored = db.select().from(orders).where(eq(orders.id, r.order.id)).get()!;
       expect(restored.status).toBe('PAID_WAITING');
@@ -435,7 +435,7 @@ describe('OrderLifecycleService', () => {
         transactionId: 'tx_staff_rf_no',
       });
 
-      const refunded = await svc.refundFullOrder(r.order.id, '顾客临时有事');
+      const refunded = await svc.refundFullOrder(r.order.id, '顾客临时有事', DEFAULT_STORE_ID);
       expect(refunded.status).toBe('REFUNDED');
       expect(refundNos).toEqual([`rf_${r.order.id}`]);
     } finally {
@@ -515,7 +515,7 @@ describe('OrderLifecycleService', () => {
         transactionId: 'tx_cas_restore',
       });
 
-      const refundPromise = svc.refundFullOrder(r.order.id, '顾客改单');
+      const refundPromise = svc.refundFullOrder(r.order.id, '顾客改单', DEFAULT_STORE_ID);
       const started = Date.now();
       while (Date.now() - started < 2000) {
         if (db.select().from(orders).where(eq(orders.id, r.order.id)).get()?.status === 'REFUNDING') {
@@ -575,7 +575,7 @@ describe('OrderLifecycleService', () => {
         transactionId: 'tx_cas_advance',
       });
 
-      const refundPromise = svc.refundFullOrder(r.order.id, '顾客临时有事');
+      const refundPromise = svc.refundFullOrder(r.order.id, '顾客临时有事', DEFAULT_STORE_ID);
       const started = Date.now();
       while (Date.now() - started < 2000) {
         if (db.select().from(orders).where(eq(orders.id, r.order.id)).get()?.status === 'REFUNDING') {
@@ -587,7 +587,7 @@ describe('OrderLifecycleService', () => {
         'REFUNDING',
       );
 
-      const err = await svc.advanceOrderStatus(r.order.id, 'MAKING').then(
+      const err = await svc.advanceOrderStatus(r.order.id, 'MAKING', DEFAULT_STORE_ID).then(
         () => {
           throw new Error('expected advanceOrderStatus to reject');
         },
@@ -604,6 +604,127 @@ describe('OrderLifecycleService', () => {
       expect(refunded.status).toBe('REFUNDED');
       expect(db.select().from(orders).where(eq(orders.id, r.order.id)).get()!.status).toBe(
         'REFUNDED',
+      );
+    } finally {
+      close();
+    }
+  });
+
+  it('rejects cross-store advance/refund/pay even when order id is known', async () => {
+    const OTHER_STORE = 'store_foreign';
+    const { svc, db, close } = await setup();
+    try {
+      const now = Date.now();
+      db.insert(stores)
+        .values({
+          id: OTHER_STORE,
+          name: '外店',
+          bannersJson: '[]',
+          isOpen: 1,
+          businessHoursJson: '{"start":"00:00","end":"23:59"}',
+          pickupPrefix: 'Z',
+          updatedAt: now,
+        })
+        .run();
+      db.insert(orders)
+        .values({
+          id: 'ord_foreign',
+          orderNo: 'XC_FOREIGN_1',
+          storeId: OTHER_STORE,
+          customerId: 'cust_1',
+          bizDate: '2026-12-10',
+          pickupCode: 'Z001',
+          diningType: 'TAKEAWAY',
+          status: 'PAID_WAITING',
+          totalCents: 1800,
+          paidCents: 1800,
+          itemCount: 1,
+          customerRemark: null,
+          paymentProvider: 'MOCK',
+          paidAt: now,
+          expiresAt: now + 900_000,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .run();
+      db.insert(orders)
+        .values({
+          id: 'ord_foreign_pending',
+          orderNo: 'XC_FOREIGN_PENDING',
+          storeId: OTHER_STORE,
+          customerId: 'cust_1',
+          bizDate: '2026-12-10',
+          pickupCode: null,
+          diningType: 'TAKEAWAY',
+          status: 'PENDING_PAYMENT',
+          totalCents: 1800,
+          paidCents: 0,
+          itemCount: 1,
+          customerRemark: null,
+          paymentProvider: 'MOCK',
+          expiresAt: now + 900_000,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .run();
+
+      const advanceErr = await svc
+        .advanceOrderStatus('ord_foreign', 'MAKING', DEFAULT_STORE_ID)
+        .then(
+          () => {
+            throw new Error('expected advance to reject');
+          },
+          (caught) => caught,
+        );
+      expect(advanceErr).toBeInstanceOf(BusinessError);
+      expect(advanceErr.statusCode).toBe(404);
+      expect(db.select().from(orders).where(eq(orders.id, 'ord_foreign')).get()!.status).toBe(
+        'PAID_WAITING',
+      );
+
+      const refundErr = await svc
+        .refundFullOrder('ord_foreign', '跨店退款', DEFAULT_STORE_ID)
+        .then(
+          () => {
+            throw new Error('expected refund to reject');
+          },
+          (caught) => caught,
+        );
+      expect(refundErr).toBeInstanceOf(BusinessError);
+      expect(refundErr.statusCode).toBe(404);
+      expect(db.select().from(orders).where(eq(orders.id, 'ord_foreign')).get()!.status).toBe(
+        'PAID_WAITING',
+      );
+
+      const payErr = (() => {
+        try {
+          svc.requireCustomerOrderForPay('ord_foreign_pending', 'cust_1', DEFAULT_STORE_ID);
+          throw new Error('expected pay lookup to reject');
+        } catch (caught) {
+          return caught;
+        }
+      })();
+      expect(payErr).toBeInstanceOf(BusinessError);
+      expect((payErr as BusinessError).statusCode).toBe(404);
+
+      const cancelErr = (() => {
+        try {
+          svc.cancelPendingOrder('ord_foreign_pending', 'cust_1', DEFAULT_STORE_ID);
+          throw new Error('expected cancel to reject');
+        } catch (caught) {
+          return caught;
+        }
+      })();
+      expect(cancelErr).toBeInstanceOf(BusinessError);
+      expect((cancelErr as BusinessError).statusCode).toBe(404);
+      expect(
+        db.select().from(orders).where(eq(orders.id, 'ord_foreign_pending')).get()!.status,
+      ).toBe('PENDING_PAYMENT');
+
+      // Same-store path still works
+      await svc.advanceOrderStatus('ord_foreign', 'MAKING', OTHER_STORE);
+      expect(db.select().from(orders).where(eq(orders.id, 'ord_foreign')).get()!.status).toBe(
+        'MAKING',
       );
     } finally {
       close();
