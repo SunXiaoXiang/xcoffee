@@ -7,6 +7,12 @@ services:
       - "${PORT:-3000}:3000"
     env_file:
       - .env
+    environment:
+      PORT: ${PORT:-3000}
+      DB_PATH: /app/data/xcoffee.db
+      UPLOAD_DIR: /app/uploads
+      ADMIN_DIST_DIR: /app/apps/admin/dist
+      NODE_ENV: production
     volumes:
       - ./data:/app/data
       - ./uploads:/app/uploads
