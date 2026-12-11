@@ -94,12 +94,23 @@ export function createAdminOrderRoutes(deps: {
     return c.json({ orders: hydrateOrders(rows) });
   });
 
+  const orderInStore = (orderId: string, storeId: string) =>
+    deps.db
+      .select()
+      .from(orders)
+      .where(and(eq(orders.id, orderId), eq(orders.storeId, storeId)))
+      .get();
+
   // 推进订单状态（BARISTA & MANAGER）
   app.patch('/orders/:id/status', async (c) => {
     const parsed = z
       .object({ status: z.enum(['MAKING', 'READY_FOR_PICKUP', 'COMPLETED']) })
       .safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) return c.json({ error: '无效的目标状态' }, 400);
+    const storeId = c.get('staff').storeId;
+    if (!orderInStore(c.req.param('id'), storeId)) {
+      return c.json({ error: '订单不存在' }, 404);
+    }
     const updated = await deps.lifecycle.advanceOrderStatus(
       c.req.param('id'),
       parsed.data.status as OrderStatus,
@@ -112,6 +123,10 @@ export function createAdminOrderRoutes(deps: {
     const body = z
       .object({ printerType: z.enum(['LABEL_CUP', 'RECEIPT']).optional() })
       .safeParse(await c.req.json().catch(() => ({})));
+    const storeId = c.get('staff').storeId;
+    if (!orderInStore(c.req.param('id'), storeId)) {
+      return c.json({ error: '订单不存在' }, 404);
+    }
     await deps.printer.dispatchOrderPrintJobs(
       c.req.param('id'),
       body.success ? (body.data.printerType as PrinterType | undefined) : undefined,
@@ -121,6 +136,10 @@ export function createAdminOrderRoutes(deps: {
 
   // 查看打印日志与虚拟杯贴内容（BARISTA & MANAGER）
   app.get('/orders/:id/print-jobs', (c) => {
+    const storeId = c.get('staff').storeId;
+    if (!orderInStore(c.req.param('id'), storeId)) {
+      return c.json({ error: '订单不存在' }, 404);
+    }
     const jobs = deps.db
       .select()
       .from(printJobs)
@@ -169,6 +188,10 @@ export function createAdminOrderRoutes(deps: {
       .object({ reason: z.string().min(1).max(100) })
       .safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) return c.json({ error: '请填写退款原因' }, 400);
+    const storeId = c.get('staff').storeId;
+    if (!orderInStore(c.req.param('id'), storeId)) {
+      return c.json({ error: '订单不存在' }, 404);
+    }
     const refunded = await deps.lifecycle.refundFullOrder(c.req.param('id'), parsed.data.reason);
     return c.json({ order: refunded });
   });

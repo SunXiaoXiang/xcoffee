@@ -1,4 +1,4 @@
-import { eq, inArray } from 'drizzle-orm';
+import { and, eq, inArray } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import type { AppConfig } from '../config.js';
@@ -174,7 +174,12 @@ export function createAdminStoreRoutes(deps: {
     const parsed = printerSchema.partial().safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) return c.json({ error: '打印机参数错误' }, 400);
     const id = c.req.param('id');
-    const existing = deps.db.select().from(printers).where(eq(printers.id, id)).get();
+    const storeId = c.get('staff').storeId;
+    const existing = deps.db
+      .select()
+      .from(printers)
+      .where(and(eq(printers.id, id), eq(printers.storeId, storeId)))
+      .get();
     if (!existing) return c.json({ error: '打印机不存在' }, 404);
     const d = parsed.data;
     deps.db
@@ -188,18 +193,32 @@ export function createAdminStoreRoutes(deps: {
         isEnabled: d.isEnabled !== undefined ? (d.isEnabled ? 1 : 0) : existing.isEnabled,
         updatedAt: Date.now(),
       })
-      .where(eq(printers.id, id))
+      .where(and(eq(printers.id, id), eq(printers.storeId, storeId)))
       .run();
     return c.json({ id });
   });
 
   app.delete('/printers/:id', requireManager(), (c) => {
-    deps.db.delete(printers).where(eq(printers.id, c.req.param('id'))).run();
+    const id = c.req.param('id');
+    const storeId = c.get('staff').storeId;
+    const res = deps.db
+      .delete(printers)
+      .where(and(eq(printers.id, id), eq(printers.storeId, storeId)))
+      .run();
+    if (res.changes === 0) return c.json({ error: '打印机不存在' }, 404);
     return c.json({ deleted: true });
   });
 
   app.post('/printers/:id/test', requireManager(), async (c) => {
-    const result = await deps.printer.testPrinter(c.req.param('id'));
+    const id = c.req.param('id');
+    const storeId = c.get('staff').storeId;
+    const existing = deps.db
+      .select()
+      .from(printers)
+      .where(and(eq(printers.id, id), eq(printers.storeId, storeId)))
+      .get();
+    if (!existing) return c.json({ error: '打印机不存在' }, 404);
+    const result = await deps.printer.testPrinter(id);
     return c.json(result, result.ok ? 200 : 400);
   });
 
@@ -260,7 +279,12 @@ export function createAdminStoreRoutes(deps: {
       .safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) return c.json({ error: '员工更新参数错误' }, 400);
     const id = c.req.param('id');
-    const existing = deps.db.select().from(staffUsers).where(eq(staffUsers.id, id)).get();
+    const storeId = c.get('staff').storeId;
+    const existing = deps.db
+      .select()
+      .from(staffUsers)
+      .where(and(eq(staffUsers.id, id), eq(staffUsers.storeId, storeId)))
+      .get();
     if (!existing) return c.json({ error: '员工不存在' }, 404);
     const d = parsed.data;
     deps.db
@@ -271,7 +295,7 @@ export function createAdminStoreRoutes(deps: {
         isActive: d.isActive !== undefined ? (d.isActive ? 1 : 0) : existing.isActive,
         passwordHash: d.password ? hashPassword(d.password) : existing.passwordHash,
       })
-      .where(eq(staffUsers.id, id))
+      .where(and(eq(staffUsers.id, id), eq(staffUsers.storeId, storeId)))
       .run();
     return c.json({ id });
   });
