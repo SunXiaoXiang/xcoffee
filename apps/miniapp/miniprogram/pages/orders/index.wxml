@@ -1,0 +1,16 @@
+<view class="page">
+  <view wx:if="{{loading}}" class="muted empty">加载中…</view>
+  <view wx:elif="{{!orders.length}}" class="muted empty">暂无订单</view>
+
+  <view wx:for="{{orders}}" wx:key="id" class="card" data-id="{{item.id}}" bindtap="onOpen">
+    <view class="row between">
+      <view class="code">{{item.pickupCode || '待出号'}}</view>
+      <view class="status">{{item.statusLabel}}</view>
+    </view>
+    <view class="muted tiny">{{item.summary}}</view>
+    <view class="row between footer">
+      <text>{{item.totalText}}</text>
+      <view wx:if="{{item.canReorder}}" class="btn-secondary tiny-btn" catchtap="onReorder" data-id="{{item.id}}">再来一单</view>
+    </view>
+  </view>
+</view>

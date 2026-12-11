@@ -1,0 +1,8 @@
+.page { padding: 24rpx; }
+.card { background: #fff; border-radius: 20rpx; padding: 28rpx; margin-bottom: 16rpx; }
+.hero .name { font-size: 40rpx; font-weight: 700; }
+.tiny { font-size: 24rpx; margin-top: 8rpx; }
+.title { font-weight: 700; margin-bottom: 16rpx; }
+.row { padding: 10rpx 0; color: rgba(60,42,33,.8); }
+.call { margin-top: 20rpx; }
+.tip { font-size: 22rpx; line-height: 1.5; padding: 12rpx; }

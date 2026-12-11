@@ -1,0 +1,103 @@
+<view class="page">
+  <view class="top">
+    <view class="row between">
+      <view>
+        <view class="store-name">{{store.name || 'XCoffee'}}</view>
+        <view class="muted tiny">{{store.isCurrentlyOpen ? '营业中' : '已打烊'}} · 前方约 {{waitingCups}} 杯</view>
+      </view>
+      <view class="dining">
+        <view class="chip {{diningType==='DINE_IN'?'on':''}}" data-type="DINE_IN" bindtap="onDining">堂食</view>
+        <view class="chip {{diningType==='TAKEAWAY'?'on':''}}" data-type="TAKEAWAY" bindtap="onDining">打包</view>
+      </view>
+    </view>
+    <view wx:if="{{store.announcement}}" class="announce">{{store.announcement}}</view>
+  </view>
+
+  <scroll-view wx:if="{{banners.length}}" class="banners" scroll-x>
+    <image wx:for="{{banners}}" wx:key="imageUrl" class="banner" src="{{item.imageUrl}}" mode="aspectFill" />
+  </scroll-view>
+
+  <view class="body">
+    <scroll-view class="cats" scroll-y>
+      <view
+        wx:for="{{categories}}"
+        wx:key="id"
+        class="cat {{activeCategoryId===item.id?'on':''}}"
+        data-id="{{item.id}}"
+        bindtap="onSelectCategory"
+      >{{item.name}}</view>
+    </scroll-view>
+
+    <scroll-view class="products" scroll-y>
+      <view
+        wx:for="{{visibleProducts}}"
+        wx:key="id"
+        class="product {{item.isSoldOut?'sold-out':''}}"
+        data-id="{{item.id}}"
+        bindtap="onOpenProduct"
+      >
+        <view class="pinfo">
+          <view class="pname">{{item.name}}</view>
+          <view class="muted tiny">{{item.subtitle || ''}}</view>
+          <view class="price">{{item.priceText}}</view>
+        </view>
+        <view class="add">{{item.isSoldOut ? '估清' : '+'}}</view>
+      </view>
+    </scroll-view>
+  </view>
+
+  <view class="cart-bar" wx:if="{{cartCount>0}}" bindtap="onToggleCart">
+    <view>
+      <view class="cart-count">购物袋 {{cartCount}}</view>
+      <view class="price">{{cartTotalText}}</view>
+    </view>
+    <view class="btn-primary go" catchtap="onCheckout">去结算</view>
+  </view>
+
+  <view class="sheet-mask" wx:if="{{sheetOpen || cartOpen}}" bindtap="onCloseOverlays"></view>
+
+  <view class="sheet" wx:if="{{cartOpen}}">
+    <view class="sheet-title">购物袋</view>
+    <view wx:for="{{cart}}" wx:key="key" class="cart-line">
+      <view class="grow">
+        <view>{{item.productName}}</view>
+        <view class="muted tiny">{{item.optionsText}}</view>
+      </view>
+      <view class="qty">
+        <text data-key="{{item.key}}" data-delta="-1" bindtap="onChangeQty">−</text>
+        <text>{{item.quantity}}</text>
+        <text data-key="{{item.key}}" data-delta="1" bindtap="onChangeQty">+</text>
+      </view>
+    </view>
+  </view>
+
+  <view class="sheet" wx:if="{{sheetOpen}}">
+    <view class="sheet-title">{{sheetProduct.name}}</view>
+    <view class="muted tiny">{{sheetProduct.subtitle}}</view>
+    <view wx:for="{{sheetGroups}}" wx:key="id" class="group">
+      <view class="group-name">{{item.name}}</view>
+      <view class="opts">
+        <view
+          wx:for="{{item.items}}"
+          wx:for-item="opt"
+          wx:key="id"
+          class="opt {{opt.disabled?'sold-out':''}} {{opt.selected?'on':''}}"
+          data-group="{{item.id}}"
+          data-id="{{opt.id}}"
+          data-type="{{item.selectionType}}"
+          bindtap="onToggleOption"
+        >
+          {{opt.name}}<text wx:if="{{opt.priceDeltaCents>0}}"> +{{opt.deltaText}}</text>
+        </view>
+      </view>
+    </view>
+    <view class="sheet-actions">
+      <view class="qty">
+        <text bindtap="onSheetQty" data-delta="-1">−</text>
+        <text>{{sheetQty}}</text>
+        <text bindtap="onSheetQty" data-delta="1">+</text>
+      </view>
+      <view class="btn-primary grow" bindtap="onAddSheet">加入 · {{sheetPriceText}}</view>
+    </view>
+  </view>
+</view>

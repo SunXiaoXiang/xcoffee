@@ -1,0 +1,39 @@
+<view class="page">
+  <view class="card">
+    <view class="row between">
+      <text>就餐方式</text>
+      <view class="dining">
+        <view class="chip {{diningType==='DINE_IN'?'on':''}}" data-type="DINE_IN" bindtap="onDining">堂食</view>
+        <view class="chip {{diningType==='TAKEAWAY'?'on':''}}" data-type="TAKEAWAY" bindtap="onDining">打包</view>
+      </view>
+    </view>
+  </view>
+
+  <view class="card">
+    <view class="title">订单明细</view>
+    <view wx:for="{{cart}}" wx:key="key" class="line">
+      <view class="grow">
+        <view>{{item.productName}} ×{{item.quantity}}</view>
+        <view class="muted tiny">{{item.optionsText}}</view>
+      </view>
+      <view>{{item.lineText}}</view>
+    </view>
+    <view class="row between total">
+      <text>合计</text>
+      <text class="price">{{totalText}}</text>
+    </view>
+  </view>
+
+  <view class="card">
+    <view class="title">备注</view>
+    <view class="tags">
+      <view wx:for="{{remarkTags}}" wx:key="*this" class="tag" data-tag="{{item}}" bindtap="onTag">{{item}}</view>
+    </view>
+    <input class="input" placeholder="口味偏好 / 少冰等" value="{{remark}}" bindinput="onRemark" />
+  </view>
+
+  <view class="pay-bar">
+    <view class="price">{{totalText}}</view>
+    <view class="btn-primary" bindtap="onPay">{{paying ? '支付中…' : (paymentMode==='mock' ? '模拟支付' : '微信支付')}}</view>
+  </view>
+</view>

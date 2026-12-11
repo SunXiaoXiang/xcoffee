@@ -1,0 +1,19 @@
+.page { padding: 24rpx; }
+.card { background: #fff; border-radius: 20rpx; padding: 24rpx; margin-bottom: 16rpx; }
+.hero { text-align: center; }
+.code { font-size: 72rpx; font-weight: 700; letter-spacing: 4rpx; }
+.status { margin-top: 8rpx; color: var(--accent); }
+.steps { display: flex; justify-content: space-between; }
+.step { flex: 1; text-align: center; opacity: .35; }
+.step.on { opacity: 1; color: var(--brand); }
+.dot { width: 18rpx; height: 18rpx; border-radius: 50%; background: currentColor; margin: 0 auto 10rpx; }
+.label { font-size: 22rpx; }
+.title { font-weight: 700; margin-bottom: 12rpx; }
+.line { display: flex; justify-content: space-between; padding: 12rpx 0; }
+.tiny { font-size: 22rpx; margin-top: 4rpx; }
+.row { display: flex; }
+.between { justify-content: space-between; }
+.total { margin-top: 12rpx; font-weight: 700; }
+.price { font-size: 32rpx; }
+.actions { margin-top: 24rpx; }
+.grow { flex: 1; margin-right: 12rpx; }
