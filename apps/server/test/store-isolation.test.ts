@@ -1,3 +1,4 @@
+import { eq } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { describe, expect, it } from 'vitest';
 import { loadConfig } from '../src/config.js';
@@ -21,8 +22,10 @@ import { createAdminAuthRoutes } from '../src/routes/admin-auth.js';
 import { createAdminCatalogRoutes } from '../src/routes/admin-catalog.js';
 import { createAdminOrderRoutes } from '../src/routes/admin-orders.js';
 import { createAdminStoreRoutes } from '../src/routes/admin-store.js';
+import { createMpAuthRoutes } from '../src/routes/mp-auth.js';
+import { createMpRoutes } from '../src/routes/mp-orders.js';
+import { BusinessError, OrderLifecycleService } from '../src/services/order-lifecycle.js';
 import { createPaymentProvider } from '../src/services/payment.js';
-import { OrderLifecycleService } from '../src/services/order-lifecycle.js';
 import { PrinterService } from '../src/services/printer.js';
 import { WechatService } from '../src/services/wechat.js';
 
@@ -226,6 +229,94 @@ describe('single-store write isolation by storeId', () => {
         .all()
         .find((p) => p.id === 'prod_latte' && p.storeId === DEFAULT_STORE_ID);
       expect(homeProd?.isSoldOut).toBe(1);
+    } finally {
+      close();
+    }
+  });
+
+  it('blocks customer mock-pay / cancel against foreign-store order ids', async () => {
+    const { db, sqlite, close } = createDatabase(':memory:');
+    await seedDatabase(db);
+    const now = Date.now();
+
+    db.insert(stores)
+      .values({
+        id: OTHER_STORE,
+        name: '另一家店',
+        bannersJson: '[]',
+        isOpen: 1,
+        businessHoursJson: '{"start":"00:00","end":"23:59"}',
+        pickupPrefix: 'B',
+        updatedAt: now,
+      })
+      .run();
+
+    const config = loadConfig({ PAYMENT_MODE: 'mock', MOCK_WX_LOGIN: 'true' });
+    const payment = createPaymentProvider(config);
+    const sse = new SseHub();
+    const wechat = new WechatService(config);
+    const printer = new PrinterService(db, sse);
+    const lifecycle = new OrderLifecycleService({ db, sqlite, payment, printer, wechat, sse });
+
+    const app = new Hono();
+    app.onError((err, c) => {
+      if (err instanceof BusinessError) return c.json({ error: err.message }, err.statusCode);
+      return c.json({ error: err.message }, 500);
+    });
+    app.route('/api/mp/auth', createMpAuthRoutes({ db, config, wechat }));
+    app.route('/api/mp', createMpRoutes({ db, config, lifecycle, payment }));
+
+    try {
+      const login = await app.request('/api/mp/auth/login', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ code: 'wx_iso_pay' }),
+      });
+      expect(login.status).toBe(200);
+      const body = (await login.json()) as { token: string; customer: { id: string } };
+      const auth = {
+        authorization: `Bearer ${body.token}`,
+        'content-type': 'application/json',
+      };
+
+      // Same customer owns a pending order that belongs to another store.
+      db.insert(orders)
+        .values({
+          id: 'ord_other_pending',
+          orderNo: 'XC_OTHER_PENDING',
+          storeId: OTHER_STORE,
+          customerId: body.customer.id,
+          bizDate: '2026-12-10',
+          pickupCode: null,
+          diningType: 'TAKEAWAY',
+          status: 'PENDING_PAYMENT',
+          totalCents: 1800,
+          paidCents: 0,
+          itemCount: 1,
+          customerRemark: null,
+          paymentProvider: 'MOCK',
+          expiresAt: now + 900_000,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .run();
+
+      const pay = await app.request('/api/mp/orders/ord_other_pending/mock-pay', {
+        method: 'POST',
+        headers: auth,
+      });
+      expect(pay.status).toBe(404);
+
+      const cancel = await app.request('/api/mp/orders/ord_other_pending/cancel', {
+        method: 'POST',
+        headers: auth,
+      });
+      expect(cancel.status).toBe(404);
+
+      const pending = db.select().from(orders).where(eq(orders.id, 'ord_other_pending')).get();
+      expect(pending?.status).toBe('PENDING_PAYMENT');
+      expect(pending?.paidCents).toBe(0);
+      expect(pending?.storeId).toBe(OTHER_STORE);
     } finally {
       close();
     }

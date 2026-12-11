@@ -245,7 +245,7 @@ export class OrderLifecycleService {
                paid_at = COALESCE(paid_at, ?),
                refund_reason = COALESCE(refund_reason, ?),
                updated_at = ?
-           WHERE id = ? AND status = ?`,
+           WHERE id = ? AND store_id = ? AND status = ?`,
         )
         .run(
           params.paidCents,
@@ -254,13 +254,18 @@ export class OrderLifecycleService {
           AUTO_REFUND_REASON,
           now,
           existing.id,
+          existing.storeId,
           fromStatus,
         );
       if (locked.changes === 1) {
         outcome = 'NEED_AUTO_REFUND';
         return;
       }
-      const after = this.deps.db.select().from(orders).where(eq(orders.id, existing.id)).get();
+      const after = this.deps.db
+        .select()
+        .from(orders)
+        .where(and(eq(orders.id, existing.id), eq(orders.storeId, existing.storeId)))
+        .get();
       if (after?.status === 'REFUNDED') {
         outcome = 'ALREADY_REFUNDED';
       } else if (after?.status === 'REFUNDING' && after.refundReason === AUTO_REFUND_REASON) {
@@ -274,21 +279,33 @@ export class OrderLifecycleService {
         .prepare(
           `UPDATE orders
            SET status = 'PAID_WAITING', paid_cents = ?, wx_transaction_id = ?, paid_at = ?, biz_date = ?, updated_at = ?
-           WHERE id = ? AND status = 'PENDING_PAYMENT'`,
+           WHERE id = ? AND store_id = ? AND status = 'PENDING_PAYMENT'`,
         )
-        .run(params.paidCents, params.transactionId, now, bizDate, now, existing.id);
+        .run(
+          params.paidCents,
+          params.transactionId,
+          now,
+          bizDate,
+          now,
+          existing.id,
+          existing.storeId,
+        );
 
       if (res.changes === 1) {
         assignedPickupCode = allocatePickupCode();
         this.deps.sqlite
-          .prepare(`UPDATE orders SET pickup_code = ? WHERE id = ?`)
-          .run(assignedPickupCode, existing.id);
+          .prepare(`UPDATE orders SET pickup_code = ? WHERE id = ? AND store_id = ?`)
+          .run(assignedPickupCode, existing.id, existing.storeId);
         outcome = 'PROCESSED';
         return;
       }
 
       // 临界点检查：若刚被超时关单但微信侧已真实扣款
-      const current = this.deps.db.select().from(orders).where(eq(orders.id, existing.id)).get()!;
+      const current = this.deps.db
+        .select()
+        .from(orders)
+        .where(and(eq(orders.id, existing.id), eq(orders.storeId, existing.storeId)))
+        .get()!;
       if (current.status === 'REFUNDED') {
         outcome = 'ALREADY_REFUNDED';
         return;
@@ -309,7 +326,7 @@ export class OrderLifecycleService {
             .prepare(
               `UPDATE orders
                SET status = 'PAID_WAITING', paid_cents = ?, wx_transaction_id = ?, paid_at = ?, biz_date = ?, pickup_code = ?, updated_at = ?
-               WHERE id = ? AND status = 'CANCELLED'`,
+               WHERE id = ? AND store_id = ? AND status = 'CANCELLED'`,
             )
             .run(
               params.paidCents,
@@ -319,6 +336,7 @@ export class OrderLifecycleService {
               assignedPickupCode,
               now,
               existing.id,
+              existing.storeId,
             );
           outcome = 'PROCESSED';
         }
@@ -334,7 +352,11 @@ export class OrderLifecycleService {
     }
 
     if (outcome === 'NEED_AUTO_REFUND') {
-      const charged = this.deps.db.select().from(orders).where(eq(orders.id, existing.id)).get()!;
+      const charged = this.deps.db
+        .select()
+        .from(orders)
+        .where(and(eq(orders.id, existing.id), eq(orders.storeId, existing.storeId)))
+        .get()!;
       return this.completeAutoRefund(charged);
     }
 
@@ -343,13 +365,24 @@ export class OrderLifecycleService {
       orderId: existing.id,
       pickupCode: assignedPickupCode,
     });
-    void this.deps.printer.dispatchOrderPrintJobs(existing.id);
+    void this.deps.printer.dispatchOrderPrintJobs(existing.id, undefined, existing.storeId);
 
     return { processed: true, orderId: existing.id };
   }
 
+  private requireOrderInStore(orderId: string, storeId: string) {
+    const order = this.deps.db
+      .select()
+      .from(orders)
+      .where(and(eq(orders.id, orderId), eq(orders.storeId, storeId)))
+      .get();
+    if (!order) throw new BusinessError('订单不存在', 404);
+    return order;
+  }
+
   private casCompleteRefunded(
     orderId: string,
+    storeId: string,
     patch: {
       refundedCents?: number;
       wxRefundId?: string | null;
@@ -366,7 +399,9 @@ export class OrderLifecycleService {
         refundedAt: patch.refundedAt,
         updatedAt: now,
       })
-      .where(and(eq(orders.id, orderId), eq(orders.status, 'REFUNDING')))
+      .where(
+        and(eq(orders.id, orderId), eq(orders.storeId, storeId), eq(orders.status, 'REFUNDING')),
+      )
       .run();
     return res.changes === 1;
   }
@@ -384,7 +419,11 @@ export class OrderLifecycleService {
   private async completeAutoRefund(
     order: typeof orders.$inferSelect,
   ): Promise<{ processed: boolean; autoRefunded: boolean; orderId: string }> {
-    const latest = this.deps.db.select().from(orders).where(eq(orders.id, order.id)).get();
+    const latest = this.deps.db
+      .select()
+      .from(orders)
+      .where(and(eq(orders.id, order.id), eq(orders.storeId, order.storeId)))
+      .get();
     if (!latest) {
       return { processed: false, autoRefunded: false, orderId: order.id };
     }
@@ -397,7 +436,7 @@ export class OrderLifecycleService {
     if (latest.wxRefundId && (latest.refundedCents ?? 0) > 0) {
       const now = Date.now();
       if (
-        !this.casCompleteRefunded(latest.id, {
+        !this.casCompleteRefunded(latest.id, latest.storeId, {
           refundedAt: latest.refundedAt ?? now,
         })
       ) {
@@ -424,7 +463,7 @@ export class OrderLifecycleService {
       }
       const now = Date.now();
       if (
-        !this.casCompleteRefunded(latest.id, {
+        !this.casCompleteRefunded(latest.id, latest.storeId, {
           refundedCents: refundCents,
           wxRefundId: refundRes.refundId,
           refundedAt: now,
@@ -439,9 +478,8 @@ export class OrderLifecycleService {
     }
   }
 
-  async advanceOrderStatus(orderId: string, targetStatus: OrderStatus) {
-    const order = this.deps.db.select().from(orders).where(eq(orders.id, orderId)).get();
-    if (!order) throw new BusinessError('订单不存在', 404);
+  async advanceOrderStatus(orderId: string, targetStatus: OrderStatus, storeId: string) {
+    const order = this.requireOrderInStore(orderId, storeId);
     const expectedStatus = order.status as OrderStatus;
     if (!canTransitionOrderStatus(expectedStatus, targetStatus)) {
       throw new BusinessError(`订单当前状态「${order.status}」不允许变更为「${targetStatus}」`, 409);
@@ -456,14 +494,20 @@ export class OrderLifecycleService {
     const cas = this.deps.db
       .update(orders)
       .set(patch)
-      .where(and(eq(orders.id, orderId), eq(orders.status, expectedStatus)))
+      .where(
+        and(
+          eq(orders.id, orderId),
+          eq(orders.storeId, storeId),
+          eq(orders.status, expectedStatus),
+        ),
+      )
       .run();
     if (cas.changes === 0) {
       throw new BusinessError('订单状态正在变更，请重试', 409);
     }
 
-    const updated = this.deps.db.select().from(orders).where(eq(orders.id, orderId)).get()!;
-    this.deps.sse.broadcast(order.storeId, 'ORDER_UPDATED', {
+    const updated = this.requireOrderInStore(orderId, storeId);
+    this.deps.sse.broadcast(storeId, 'ORDER_UPDATED', {
       orderId,
       status: targetStatus,
       pickupCode: updated.pickupCode,
@@ -475,7 +519,7 @@ export class OrderLifecycleService {
         .from(customers)
         .where(eq(customers.id, updated.customerId))
         .get();
-      const store = this.deps.db.select().from(stores).where(eq(stores.id, updated.storeId)).get();
+      const store = this.deps.db.select().from(stores).where(eq(stores.id, storeId)).get();
       const items = this.deps.db.select().from(orderItems).where(eq(orderItems.orderId, orderId)).all();
       const summary = items.map((i) => i.productNameSnapshot).join('、');
       if (cust) {
@@ -493,9 +537,19 @@ export class OrderLifecycleService {
     return updated;
   }
 
-  cancelPendingOrder(orderId: string, customerId: string) {
-    const order = this.deps.db.select().from(orders).where(eq(orders.id, orderId)).get();
-    if (!order || order.customerId !== customerId) {
+  cancelPendingOrder(orderId: string, customerId: string, storeId: string) {
+    const order = this.deps.db
+      .select()
+      .from(orders)
+      .where(
+        and(
+          eq(orders.id, orderId),
+          eq(orders.storeId, storeId),
+          eq(orders.customerId, customerId),
+        ),
+      )
+      .get();
+    if (!order) {
       throw new BusinessError('订单不存在', 404);
     }
     if (!canCancelOrderStatus(order.status as OrderStatus)) {
@@ -504,14 +558,39 @@ export class OrderLifecycleService {
     this.deps.db
       .update(orders)
       .set({ status: 'CANCELLED', updatedAt: Date.now() })
-      .where(and(eq(orders.id, orderId), eq(orders.status, 'PENDING_PAYMENT')))
+      .where(
+        and(
+          eq(orders.id, orderId),
+          eq(orders.storeId, storeId),
+          eq(orders.status, 'PENDING_PAYMENT'),
+        ),
+      )
       .run();
-    return this.deps.db.select().from(orders).where(eq(orders.id, orderId)).get()!;
+    return this.requireOrderInStore(orderId, storeId);
   }
 
-  async refundFullOrder(orderId: string, reason: string) {
-    const order = this.deps.db.select().from(orders).where(eq(orders.id, orderId)).get();
+  /**
+   * Customer-scoped payment settle. Rejects when the order is not owned by the
+   * customer or does not belong to the expected store (defense against cross-store pay).
+   */
+  requireCustomerOrderForPay(orderId: string, customerId: string, storeId: string) {
+    const order = this.deps.db
+      .select()
+      .from(orders)
+      .where(
+        and(
+          eq(orders.id, orderId),
+          eq(orders.storeId, storeId),
+          eq(orders.customerId, customerId),
+        ),
+      )
+      .get();
     if (!order) throw new BusinessError('订单不存在', 404);
+    return order;
+  }
+
+  async refundFullOrder(orderId: string, reason: string, storeId: string) {
+    const order = this.requireOrderInStore(orderId, storeId);
     const originalStatus = order.status as OrderStatus;
     if (!canRefundOrderStatus(originalStatus)) {
       throw new BusinessError('当前订单状态不支持退款', 409);
@@ -520,7 +599,13 @@ export class OrderLifecycleService {
     const lockRes = this.deps.db
       .update(orders)
       .set({ status: 'REFUNDING', refundReason: reason, updatedAt: Date.now() })
-      .where(and(eq(orders.id, orderId), eq(orders.status, originalStatus)))
+      .where(
+        and(
+          eq(orders.id, orderId),
+          eq(orders.storeId, storeId),
+          eq(orders.status, originalStatus),
+        ),
+      )
       .run();
     if (lockRes.changes === 0) {
       throw new BusinessError('订单状态正在变更，请重试', 409);
@@ -530,7 +615,13 @@ export class OrderLifecycleService {
       const restored = this.deps.db
         .update(orders)
         .set({ status: originalStatus, updatedAt: Date.now() })
-        .where(and(eq(orders.id, orderId), eq(orders.status, 'REFUNDING')))
+        .where(
+          and(
+            eq(orders.id, orderId),
+            eq(orders.storeId, storeId),
+            eq(orders.status, 'REFUNDING'),
+          ),
+        )
         .run();
       if (restored.changes === 0) {
         throw new BusinessError('订单状态正在变更，请重试', 409);
@@ -569,17 +660,23 @@ export class OrderLifecycleService {
         refundedAt: now,
         updatedAt: now,
       })
-      .where(and(eq(orders.id, orderId), eq(orders.status, 'REFUNDING')))
+      .where(
+        and(eq(orders.id, orderId), eq(orders.storeId, storeId), eq(orders.status, 'REFUNDING')),
+      )
       .run();
     if (completed.changes === 0) {
-      const after = this.deps.db.select().from(orders).where(eq(orders.id, orderId)).get();
+      const after = this.deps.db
+        .select()
+        .from(orders)
+        .where(and(eq(orders.id, orderId), eq(orders.storeId, storeId)))
+        .get();
       if (after?.status !== 'REFUNDED') {
         throw new BusinessError('订单状态正在变更，请重试', 409);
       }
     }
 
-    const updated = this.deps.db.select().from(orders).where(eq(orders.id, orderId)).get()!;
-    this.deps.sse.broadcast(order.storeId, 'ORDER_UPDATED', {
+    const updated = this.requireOrderInStore(orderId, storeId);
+    this.deps.sse.broadcast(storeId, 'ORDER_UPDATED', {
       orderId,
       status: 'REFUNDED',
       pickupCode: updated.pickupCode,

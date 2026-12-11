@@ -195,8 +195,20 @@ export class PrinterService {
     };
   }
 
-  async dispatchOrderPrintJobs(orderId: string, onlyType?: PrinterType): Promise<void> {
-    const order = this.db.select().from(orders).where(eq(orders.id, orderId)).get();
+  async dispatchOrderPrintJobs(
+    orderId: string,
+    onlyType?: PrinterType,
+    storeId?: string,
+  ): Promise<void> {
+    const order = this.db
+      .select()
+      .from(orders)
+      .where(
+        storeId
+          ? and(eq(orders.id, orderId), eq(orders.storeId, storeId))
+          : eq(orders.id, orderId),
+      )
+      .get();
     if (!order) return;
     const store = this.db.select().from(stores).where(eq(stores.id, order.storeId)).get();
     const items = this.db.select().from(orderItems).where(eq(orderItems.orderId, orderId)).all();

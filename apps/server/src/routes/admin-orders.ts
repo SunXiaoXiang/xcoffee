@@ -114,6 +114,7 @@ export function createAdminOrderRoutes(deps: {
     const updated = await deps.lifecycle.advanceOrderStatus(
       c.req.param('id'),
       parsed.data.status as OrderStatus,
+      storeId,
     );
     return c.json({ order: updated });
   });
@@ -130,6 +131,7 @@ export function createAdminOrderRoutes(deps: {
     await deps.printer.dispatchOrderPrintJobs(
       c.req.param('id'),
       body.success ? (body.data.printerType as PrinterType | undefined) : undefined,
+      storeId,
     );
     return c.json({ dispatched: true });
   });
@@ -192,7 +194,11 @@ export function createAdminOrderRoutes(deps: {
     if (!orderInStore(c.req.param('id'), storeId)) {
       return c.json({ error: '订单不存在' }, 404);
     }
-    const refunded = await deps.lifecycle.refundFullOrder(c.req.param('id'), parsed.data.reason);
+    const refunded = await deps.lifecycle.refundFullOrder(
+      c.req.param('id'),
+      parsed.data.reason,
+      storeId,
+    );
     return c.json({ order: refunded });
   });
 
