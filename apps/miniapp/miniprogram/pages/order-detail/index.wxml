@@ -1,0 +1,35 @@
+<view class="page" wx:if="{{order}}">
+  <view class="hero card">
+    <view class="code">{{order.pickupCode || '支付后出号'}}</view>
+    <view class="status">{{statusLabel}}</view>
+    <view class="muted" wx:if="{{order.aheadWaitingCups != null && order.aheadWaitingCups >= 0}}">
+      前方还有 {{order.aheadWaitingCups}} 杯
+    </view>
+  </view>
+
+  <view class="card steps">
+    <view wx:for="{{steps}}" wx:key="key" class="step {{index <= progress ? 'on' : ''}}">
+      <view class="dot"></view>
+      <view class="label">{{item.label}}</view>
+    </view>
+  </view>
+
+  <view class="card">
+    <view class="title">商品</view>
+    <view wx:for="{{order.items}}" wx:key="id" class="line">
+      <view class="grow">
+        <view>{{item.productName}} ×{{item.quantity}}</view>
+        <view class="muted tiny">{{item.optionsText}}</view>
+      </view>
+      <view>{{item.lineText}}</view>
+    </view>
+    <view class="row between total">
+      <text>合计</text>
+      <text class="price">{{totalText}}</text>
+    </view>
+  </view>
+
+  <view class="actions" wx:if="{{canCancel}}">
+    <view class="btn-secondary" bindtap="onCancel">取消订单</view>
+  </view>
+</view>

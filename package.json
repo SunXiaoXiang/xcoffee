@@ -5,6 +5,7 @@
   "scripts": {
     "dev:server": "pnpm --filter @xcoffee/server dev",
     "dev:admin": "pnpm --filter @xcoffee/admin dev",
+    "test:miniapp": "pnpm --filter @xcoffee/miniapp test",
     "build": "pnpm -r build",
     "test": "pnpm -r test",
     "typecheck": "pnpm -r typecheck"

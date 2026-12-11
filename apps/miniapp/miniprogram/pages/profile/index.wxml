@@ -1,0 +1,16 @@
+<view class="page">
+  <view class="card hero">
+    <view class="name">{{customer.nickname || '咖啡爱好者'}}</view>
+    <view class="muted tiny">欢迎来到 {{store.name || 'XCoffee'}}</view>
+  </view>
+
+  <view class="card">
+    <view class="title">门店信息</view>
+    <view class="row">营业时间：{{hoursText}}</view>
+    <view class="row">地址：{{store.address || '未设置'}}</view>
+    <view class="row">电话：{{store.phone || '未设置'}}</view>
+    <view class="btn-primary call" wx:if="{{store.phone}}" bindtap="onCall">一键拨打</view>
+  </view>
+
+  <view class="muted tip">开发联调：开发者工具可勾选不校验合法域名；API_BASE 默认 http://127.0.0.1:3000</view>
+</view>
